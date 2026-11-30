@@ -1411,8 +1411,16 @@ function editProduct(id){
       <div class="field"><label>售价（元）</label><input class="input" id="fPrice" type="number" step="0.01" value="${p.price}"></div>
       <div class="field"><label>安全库存（预警线${id?'，'+esc(uOf(p)):''}）</label><input class="input" id="fSafe" type="number" step="0.01" value="${id?p.safe:0}"></div>
     </div>
-    ${id?`<div class="field"><label>当前库存（本店合计）</label><input class="input" value="${qu(qtyInStore(currentStoreId,p.id),uOf(p))}" disabled></div>`:`
-    <div class="form-row two">
+    ${id?`<div class="form-row two">
+      <div class="field"><label>库存（可直接改，会记为库存调整）</label>
+        <input class="input" id="fEditQty" type="number" step="0.01" value="${qtyOf((ws[0]||{}).id,p.id)}">
+        <div style="font-size:11.5px;color:#7A6A5C;margin-top:4px">本店合计 ${qu(qtyInStore(currentStoreId,p.id),uOf(p))}</div></div>
+      <div class="field"><label>所在仓库</label>
+        <select class="inp" id="fEditWh" style="width:100%">
+          ${ws.length?ws.map(w=>`<option value="${w.id}">${esc(whLabel(w))} · 现存 ${qu(qtyOf(w.id,p.id),uOf(p))}</option>`).join(''):'<option value="">（没有可用仓库）</option>'}
+        </select>
+        <div style="font-size:11.5px;color:#7A6A5C;margin-top:4px">改数量只调整所选仓库的库存</div></div>
+    </div>`:`<div class="form-row two">
       <div class="field"><label>初始库存</label><input class="input" id="fInitQty" type="number" step="0.01" value="0" placeholder="没有就先填 0"></div>
       <div class="field"><label>入库仓库（初始库存记到这个仓）</label>
         <select class="inp" id="fInitWh" style="width:100%">
@@ -1480,6 +1488,20 @@ function editProduct(id){
       };
       if(id){
         DB.products[DB.products.findIndex(x=>x.id===id)]=obj;
+        const wsel=document.getElementById('fEditWh');
+        const whId=wsel&&wsel.value;
+        const qEl=document.getElementById('fEditQty');
+        if(whId&&qEl){
+          const nowQ=qtyOf(whId,obj.id);
+          const newQ=Math.max(0,Math.round((Number(qEl.value)||0)*1000)/1000);
+          const delta=Math.round((newQ-nowQ)*1000)/1000;
+          if(Math.abs(delta)>0.0001){
+            setQty(whId,obj.id,delta,{silent:true});
+            if(delta>0) addBatch(whId,obj.id,delta,{no:'库存调整'});
+            log('调整库存',obj.name+' '+nowQ+'→'+newQ+obj.unit+' · '+whLabel(wh(whId)));
+            toast('库存已调整 '+nowQ+' → '+newQ+obj.unit);
+          }
+        }
         log('修改商品',obj.name+' · '+obj.cat+' · 进价'+obj.cost);
       }else{
         DB.products.unshift(obj);
@@ -2925,19 +2947,19 @@ function exportProducts(list){
 }
 
 /* ---------- 商品模板下载 / 批量导入 ---------- */
-const IMP_HEADERS=['商品名称','分类','单位','进价','售价','条码','安全库存'];
+const IMP_HEADERS=['商品名称','分类','单位','库存','进价','售价','条码','安全库存'];
 function downloadDishTemplate(){
   if(!hasXLSX()){ toast('Excel 组件加载中，请稍后或检查网络','err'); return; }
   const sample=[
-    ['手切羔羊卷','肉类','斤',38,68,'6901234500028',20],
-    ['精品肥牛','肉类','斤',32,58,'',15],
-    ['鲜毛肚','内脏','斤',18,42,'',10],
-    ['宽粉','主食','份',4,12,'',30],
-    ['酸梅汤','酒水','扎',6,28,'',12]
+    ['手切羔羊卷','肉类','斤',12,38,68,'6901234500028',20],
+    ['精品肥牛','肉类','斤',8,32,58,'',15],
+    ['鲜毛肚','内脏','斤',5,18,42,'',10],
+    ['宽粉','主食','份',30,4,12,'',30],
+    ['酸梅汤','酒水','扎',24,6,28,'',12]
   ];
   const rows=[IMP_HEADERS,...sample];
   const ws=XLSX.utils.aoa_to_sheet(rows);
-  ws['!cols']=[{wch:18},{wch:10},{wch:8},{wch:8},{wch:8},{wch:20},{wch:10}];
+  ws['!cols']=[{wch:18},{wch:10},{wch:8},{wch:8},{wch:8},{wch:8},{wch:20},{wch:10}];
   const wb=XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb,ws,'商品');
   const tips=[
@@ -2947,9 +2969,10 @@ function downloadDishTemplate(){
     ['3. 「分类」建议用：肉类 / 海鲜 / 内脏 / 蔬菜 / 主食 / 酒水 / 调料 / 耗材 / 其他，也可自己写。'],
     ['4. 「条码」可留空——留空的话系统会自动生成 69 开头的 13 位店内条码，导入完就能直接打印标签。'],
     ['5. 「进价 / 售价」只填数字，不要带 ¥ 符号；进价是成本核算依据。'],
-    ['6. 「安全库存」低于这个数会在「库存预警」里提醒，并给库管发消息。'],
-    ['7. 已经有同一个条码或同名同单位的商品，会被更新而不是重复添加。'],
-    ['8. 示例的 5 行导入前删掉，或保留当测试。']
+    ['6. 「库存」填导入时的现有数量，会记到本店第一个仓库；已有商品重复导入不会覆盖库存，只更新资料。'],
+    ['7. 「安全库存」低于这个数会在「库存预警」里提醒，并给库管发消息。'],
+    ['8. 已经有同一个条码或同名同单位的商品，会被更新而不是重复添加。'],
+    ['9. 示例的 5 行导入前删掉，或保留当测试。']
   ];
   XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(tips),'填写说明');
   XLSX.writeFile(wb,'商品导入模板.xlsx');
@@ -2978,10 +3001,12 @@ function importDishes(file){
         bar:idxAny('条码','条形码','编码'),
         cost:idxAny('成本','进价'),
         price:idxAny('售价','价格','单价','金额'),
-        safe:idxAny('安全库存','安全','预警')}; break; }
+        safe:idxAny('安全库存','安全','预警'),
+        qty:(()=>{ const ex=r.findIndex(h=>h&&['库存','当前库存','初始库存','现存','数量'].includes(h)); if(ex>=0) return ex;
+                   return r.findIndex(h=>h&&h.includes('库存')&&!h.includes('安全')); })()}; break; }
     }
     if(hi<0){ toast('没找到表头，请用「下载模板」的格式填写','err'); return; }
-    let added=0, updated=0, skipped=0, autoGen=0;
+    let added=0, updated=0, skipped=0, autoGen=0, stocked=0;
     rows.slice(hi+1).forEach(r=>{
       const g=k=>map[k]>=0&&map[k]!=null?String(r[map[k]]||'').trim():'';
       const name=g('name');
@@ -3007,13 +3032,22 @@ function importDishes(file){
           barcodes:bar?[bar]:[], code:bar?bar.slice(-6):'', safe,cost,price,createdAt:nowStr()};
         if(!bar){ const auto=ensureBarcode(np); np.code=auto.slice(-6); autoGen++; }
         DB.products.unshift(np);
+        const q0=Number(String(g('qty')).replace(/[^0-9.]/g,''))||0;
+        if(q0>0){
+          const wh0=(whsOf(currentStoreId)[0])||whsOfAccount()[0];
+          if(wh0){
+            DB.stock[stockKey(wh0.id,np.id)]={qty:Math.round(q0*1000)/1000,cost};
+            addBatch(wh0.id,np.id,q0,{no:'期初导入'});
+            stocked++;
+          }
+        }
         added++;
       }
     });
     if(added||updated){
-      log('导入商品',`新增 ${added} 个，更新 ${updated} 个`);
+      log('导入商品',`新增 ${added} 个，更新 ${updated} 个${stocked?`，带初始库存 ${stocked} 个`:''}`);
       save(); render();
-      toast(`导入完成：新增 ${added} 个，更新 ${updated} 个${autoGen?`，自动生成条码 ${autoGen} 个`:''}${skipped?`，跳过空行 ${skipped}`:''}`);
+      toast(`导入完成：新增 ${added} 个，更新 ${updated} 个${stocked?`，写入库存 ${stocked} 个`:''}${autoGen?`，自动生成条码 ${autoGen} 个`:''}${skipped?`，跳过空行 ${skipped}`:''}`);
     }else toast('没有可导入的数据，检查一下「商品名称」列','err');
   };
   fr.onerror=()=>toast('文件读取失败','err');
