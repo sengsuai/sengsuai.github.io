@@ -950,7 +950,20 @@ function deleteProduct(id){
   DB.products=DB.products.filter(x=>x.id!==id);
   Object.keys(DB.stock).forEach(k=>{ if(k.endsWith('|'+id)) delete DB.stock[k]; });
   DB.batches=(DB.batches||[]).filter(b=>b.pid!==id);
+  if(window.__pSel){ window.__pSel.delete(id); try{sessionStorage.setItem('blf_prod_sel',JSON.stringify([...window.__pSel]));}catch(e){} }
   log('删除商品',p.name); save(); render(); toast('已删除');
+}
+/* 批量删除商品 */
+function deleteProducts(ids){
+  const list=(ids||[]).map(prod).filter(Boolean);
+  if(!list.length) return;
+  if(!confirm('删除后不可恢复，确定删除选中的 '+list.length+' 个商品？')) return;
+  ids.forEach(id=>{
+    DB.products=DB.products.filter(x=>x.id!==id);
+    Object.keys(DB.stock).forEach(k=>{ if(k.endsWith('|'+id)) delete DB.stock[k]; });
+    DB.batches=(DB.batches||[]).filter(b=>b.pid!==id);
+  });
+  log('批量删除商品',list.map(p=>p.name).join('、').slice(0,80)); save(); render(); toast('已删除 '+list.length+' 个商品');
 }
 /* ---------- 门店授权：用户只看得见、进得去自己负责的门店 ---------- */
 function storesOfUser(u){
@@ -1292,14 +1305,17 @@ function viewProducts(el){
       <button class="btn ghost sm" id="pScan">📷 扫码</button>
       <select class="inp" id="pCat"><option value="">全部分类</option>
         ${cats.map(c=>`<option ${prodFilter.cat===c?'selected':''}>${esc(c)}</option>`).join('')}</select>
+      ${canDeleteProduct()?`<span style="flex:1"></span><span style="font-size:12.5px;color:#7A6A5C" id="pSelCnt">已选 0 项</span>
+        <button class="btn danger sm" id="pBatchDel">批量删除</button>`:''}
     </div>
     <div class="tbl-wrap"><table>
-      <thead><tr><th>商品</th><th>分类</th><th class="num">进价</th><th class="num">售价</th>
+      <thead><tr>${canDeleteProduct()?'<th style="width:34px"><input type="checkbox" id="pAll" title="全选"></th>':''}<th>商品</th><th>分类</th><th class="num">进价</th><th class="num">售价</th>
         <th class="num">安全库存</th><th class="num">当前库存</th><th></th></tr></thead>
       <tbody>
       ${list.length?list.map(p=>{
         const q=qtyInStore(currentStoreId,p.id);
         return `<tr>
+          ${canDeleteProduct()?`<td><input type="checkbox" class="pchk" data-pid="${p.id}"></td>`:''}
           <td><b>${esc(p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc(p.barcodes?.[0]||'-')}</div></td>
           <td>${esc(p.cat||'其他')}</td>
           <td class="num">¥${money(p.cost)}</td><td class="num">¥${money(p.price)}</td>
@@ -1307,8 +1323,10 @@ function viewProducts(el){
           <td class="num">${q<p.safe?`<span class="tag warn">${qu(q,uOf(p))}</span>`:qu(q,uOf(p))}</td>
           <td style="white-space:nowrap"><button class="btn ghost sm" data-edit="${p.id}">编辑</button>
             ${canDeleteProduct()?`<button class="btn danger sm" data-pdel="${p.id}">删除</button>`:''}</td></tr>`;
-      }).join(''):`<tr><td colspan="7"><div class="empty"><span class="big">▦</span>没有匹配的商品，换个关键词或新增</div></td></tr>`}
+      }).join(''):`<tr><td colspan="${canDeleteProduct()?8:7}"><div class="empty"><span class="big">▦</span>没有匹配的商品，换个关键词或新增</div></td></tr>`}
       </tbody></table></div>`;
+  const selKey='blf_prod_sel';
+  if(!window.__pSel) window.__pSel=new Set(JSON.parse(sessionStorage.getItem(selKey)||'[]'));
 
   el.querySelector('#pKw').oninput=e=>{prodFilter.kw=e.target.value; render();};
   el.querySelector('#pCat').onchange=e=>{prodFilter.cat=e.target.value; render();};
@@ -1329,6 +1347,27 @@ function viewProducts(el){
   };
   el.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editProduct(b.dataset.edit));
   el.querySelectorAll('[data-pdel]').forEach(b=>b.onclick=()=>deleteProduct(b.dataset.pdel));
+  /* 勾选 / 全选 / 批量删除 */
+  const chks=[...el.querySelectorAll('.pchk')];
+  const all=el.querySelector('#pAll'), cnt=el.querySelector('#pSelCnt'), bd=el.querySelector('#pBatchDel');
+  const keep=()=>sessionStorage.setItem('blf_prod_sel',JSON.stringify([...window.__pSel]));
+  const sync=()=>{
+    if(cnt) cnt.textContent='已选 '+window.__pSel.size+' 项';
+    if(all){ all.checked=chks.length>0&&chks.every(c=>c.checked); all.indeterminate=!all.checked&&chks.some(c=>c.checked); }
+    if(bd){ bd.disabled=!window.__pSel.size; bd.style.opacity=window.__pSel.size?1:.45; }
+  };
+  chks.forEach(c=>{
+    c.checked=window.__pSel.has(c.dataset.pid);
+    c.onchange=()=>{ c.checked?window.__pSel.add(c.dataset.pid):window.__pSel.delete(c.dataset.pid); keep(); sync(); };
+  });
+  if(all) all.onchange=()=>{ chks.forEach(c=>{ c.checked=all.checked; all.checked?window.__pSel.add(c.dataset.pid):window.__pSel.delete(c.dataset.pid); }); keep(); sync(); };
+  if(bd) bd.onclick=()=>{
+    const ids=[...window.__pSel].filter(id=>DB.products.some(p=>p.id===id));
+    if(!ids.length){ toast('先勾选要删除的商品','err'); return; }
+    window.__pSel.clear(); keep();
+    deleteProducts(ids);
+  };
+  sync();
 }
 function findByCode(code){
   return DB.products.find(p=>p.barcodes.includes(code)||p.code===code);
