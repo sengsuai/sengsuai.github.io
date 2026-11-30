@@ -989,6 +989,18 @@ function staffOfStore(storeId,perm){
     return !s||!s.length||s.includes('*')||s.includes(storeId);
   });
 }
+/* 最近一次入库价 */
+function lastCost(pid){
+  const list=DB.stockIn.filter(d=>!d.void).map(d=>({d,it:(d.items||[]).find(i=>i.pid===pid)}))
+    .filter(x=>x.it&&Number(x.it.cost)>0).sort((a,b)=>(b.d.date||'')>(a.d.date||'')?1:-1);
+  return list.length?Number(list[0].it.cost):null;
+}
+function lastCostInfo(pid){
+  const list=DB.stockIn.filter(d=>!d.void).map(d=>({d,it:(d.items||[]).find(i=>i.pid===pid)}))
+    .filter(x=>x.it&&Number(x.it.cost)>0).sort((a,b)=>(b.d.date||'')>(a.d.date||'')?1:-1);
+  if(!list.length) return '';
+  return fmtDate(list[0].d.date)+' '+list[0].d.no;
+}
 function docBrief(items,max){
   max=max||3;
   const list=items||[];
@@ -1316,7 +1328,7 @@ function viewProducts(el){
         const q=qtyInStore(currentStoreId,p.id);
         return `<tr>
           ${canDeleteProduct()?`<td><input type="checkbox" class="pchk" data-pid="${p.id}"></td>`:''}
-          <td><b>${esc(p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc(p.barcodes?.[0]||'-')}</div></td>
+          <td><b>${esc(p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc(p.barcodes?.[0]||'-')}${p.shelfLife?` · 保质期 ${p.shelfLife} 天`:''}</div></td>
           <td>${esc(p.cat||'其他')}</td>
           <td class="num">¥${money(p.cost)}</td><td class="num">¥${money(p.price)}</td>
           <td class="num">${qu(p.safe,uOf(p))}</td>
@@ -1328,7 +1340,12 @@ function viewProducts(el){
   const selKey='blf_prod_sel';
   if(!window.__pSel) window.__pSel=new Set(JSON.parse(sessionStorage.getItem(selKey)||'[]'));
 
-  el.querySelector('#pKw').oninput=e=>{prodFilter.kw=e.target.value; render();};
+  el.querySelector('#pKw').oninput=e=>{
+    if(e.isComposing) return;
+    prodFilter.kw=e.target.value;
+    if(window.__pKwT) clearTimeout(window.__pKwT);
+    window.__pKwT=setTimeout(()=>render(),250);
+  };
   el.querySelector('#pCat').onchange=e=>{prodFilter.cat=e.target.value; render();};
   el.querySelector('#pNew').onclick=()=>editProduct(null);
   el.querySelector('#pScan').onclick=()=>openScanner(code=>{
@@ -1411,6 +1428,14 @@ function editProduct(id){
       <div class="field"><label>售价（元）</label><input class="input" id="fPrice" type="number" step="0.01" value="${p.price}"></div>
       <div class="field"><label>安全库存（预警线${id?'，'+esc(uOf(p)):''}）</label><input class="input" id="fSafe" type="number" step="0.01" value="${id?p.safe:0}"></div>
     </div>
+    <div class="form-row two">
+      <div class="field"><label>保质期（天）<span style="color:#A99C8F;font-weight:400">选填</span></label>
+        <input class="input" id="fLife" type="number" step="1" value="${p.shelfLife||''}" placeholder="如 90，入库时自动算到期日">
+        <div style="font-size:11.5px;color:#7A6A5C;margin-top:4px">填了之后入库添加这个商品，会自动带出到期日</div></div>
+      <div class="field"><label>最近入库价</label>
+        <input class="input" value="${lastCost(p.id)!=null?('¥'+money(lastCost(p.id))+'（'+lastCostInfo(p.id)+'）'):'还没有入库记录'}" disabled>
+        <div style="font-size:11.5px;color:#7A6A5C;margin-top:4px">进价和上次不一样时，库存流水的「价格流水」能看变化</div></div>
+    </div>
     ${id?`<div class="form-row two">
       <div class="field"><label>库存（可直接改，会记为库存调整）</label>
         <input class="input" id="fEditQty" type="number" step="0.01" value="${qtyOf((ws[0]||{}).id,p.id)}">
@@ -1484,8 +1509,30 @@ function editProduct(id){
         barcodes:bars, code:p.code||bars[0].slice(-6),
         safe:Number(document.getElementById('fSafe').value)||0,cost,
         price:Number(document.getElementById('fPrice').value)||0,
+        shelfLife:Number(document.getElementById('fLife').value)||0,
         createdAt:p.createdAt||nowStr()
       };
+      if(!id){
+        const q0=Number(document.getElementById('fInitQty').value)||0;
+        const wsel0=document.getElementById('fInitWh');
+        const wh0=wsel0&&wsel0.value?wh(wsel0.value):null;
+        const txt=['名称：'+name,'分类：'+cat,'单位：'+unit,'进价：¥'+money(cost),'售价：¥'+money(obj.price),
+          '保质期：'+(obj.shelfLife?obj.shelfLife+' 天':'未填'),
+          '安全库存：'+obj.safe+unit,
+          '初始库存：'+(q0>0?q0+unit+(wh0?'（记入 '+wh0.name+'）':''):'0（不建期初）')].join('\n');
+        if(!confirm('确认新增这个商品？\n\n'+txt+'\n\n保存后商品会立即出现在商品管理和库存查询里。')) return;
+      }else{
+        const qEl0=document.getElementById('fEditQty'), wsel1=document.getElementById('fEditWh');
+        const nowQ0=wsel1&&wsel1.value?qtyOf(wsel1.value,id):0;
+        const newQ0=qEl0?Math.max(0,Number(qEl0.value)||0):nowQ0;
+        const lc=lastCost(id);
+        const txt=['名称：'+name,'分类：'+cat,'单位：'+unit,
+          '进价：¥'+money(cost)+(lc!=null&&Math.abs(lc-cost)>0.005?'（最近入库价 ¥'+money(lc)+'）':''),
+          '售价：¥'+money(obj.price),'保质期：'+(obj.shelfLife?obj.shelfLife+' 天':'未填'),
+          '安全库存：'+obj.safe+unit,
+          '库存调整：'+(Math.abs(newQ0-nowQ0)>0.0001?nowQ0+' → '+newQ0+unit+(wsel1?'（'+whLabel(wh(wsel1.value))+'）':''):'不变')].join('\n');
+        if(!confirm('确认保存商品修改？\n\n'+txt)) return;
+      }
       if(id){
         DB.products[DB.products.findIndex(x=>x.id===id)]=obj;
         const wsel=document.getElementById('fEditWh');
@@ -1611,9 +1658,18 @@ function editWh(id){
 }
 
 /* ---------- 入库 ---------- */
+/* ---------- 入库 ---------- */
+let inFilter={kw:''};
 function viewInbound(el){
   const ws=whsOf(currentStoreId).filter(w=>w.active);
-  const docs=DB.stockIn.filter(d=>d.storeId===currentStoreId).slice(0,30);
+  const kw=(inFilter.kw||'').trim();
+  const all=DB.stockIn.filter(d=>d.storeId===currentStoreId);
+  const docs=all.filter(d=>{
+    if(!kw) return true;
+    const hit=(d.no||'').includes(kw)||(d.supplier||'').includes(kw)||(d.user||'').includes(kw)||(d.note||'').includes(kw)
+      ||(d.items||[]).some(i=>{const p=prod(i.pid); return p&&(p.name.includes(kw)||(p.barcodes||[]).some(b=>b.includes(kw)));});
+    return hit;
+  }).slice(0,40);
   el.innerHTML=`
     <div class="page-head"><h2>入库</h2><span class="sp"></span>
       <button class="btn ghost sm" id="iTmpl">下载模板</button>
@@ -1621,9 +1677,23 @@ function viewInbound(el){
       <button class="btn ghost sm" id="iExport">导出 Excel</button>
       <button class="btn sm" id="iNew">+ 新建入库单</button>
       <input type="file" id="iFile" accept=".xlsx,.xls,.csv" style="display:none"></div>
-    <div class="tbl-wrap"><table>
+    <div class="toolbar">
+      <input class="input" id="iKw" placeholder="搜单号 / 供应商 / 商品 / 经手人" value="${esc(kw)}" autocomplete="off">
+      <span style="flex:1"></span>
+      <span style="font-size:12.5px;color:#7A6A5C">共 ${docs.length} 张${kw?`（全部 ${all.length} 张）`:''}</span>
+    </div>
+    <div class="tbl-wrap" id="iWrap"></div>`;
+  const paint=()=>{
+    const kw2=(inFilter.kw||'').trim();
+    const list=DB.stockIn.filter(d=>d.storeId===currentStoreId).filter(d=>{
+      if(!kw2) return true;
+      return (d.no||'').includes(kw2)||(d.supplier||'').includes(kw2)||(d.user||'').includes(kw2)||(d.note||'').includes(kw2)
+        ||(d.items||[]).some(i=>{const p=prod(i.pid); return p&&(p.name.includes(kw2)||(p.barcodes||[]).some(b=>b.includes(kw2)));});
+    }).slice(0,40);
+    const wrap=document.getElementById('iWrap'); if(!wrap) return;
+    wrap.innerHTML=`<table>
       <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>供应商</th><th class="num">品类/数量（各单位）</th><th class="num">金额</th><th>经手人</th><th>状态</th><th></th></tr></thead>
-      <tbody>${docs.length?docs.map(d=>{
+      <tbody>${list.length?list.map(d=>{
         const cnt=d.items.length, q=d.items.reduce((a,i)=>a+i.qty,0);
         return `<tr>
           <td style="font-family:ui-monospace,monospace">${esc(d.no)}</td>
@@ -1632,17 +1702,25 @@ function viewInbound(el){
           <td>${esc(d.user)}</td>
           <td>${d.void?'<span class="tag gray">已作废</span>':'<span class="tag ok">已入库</span>'}</td>
           <td><button class="btn ghost sm" data-view-in="${d.id}">明细</button></td></tr>`;
-      }).join(''):`<tr><td colspan="9"><div class="empty"><span class="big">↓</span>还没有入库单，点右上角新建</div></td></tr>`}</tbody>
-    </table></div>`;
+      }).join(''):`<tr><td colspan="9"><div class="empty"><span class="big">↓</span>${kw2?'没有匹配的入库单':'还没有入库单，点右上角新建'}</div></td></tr>`}</tbody>
+    </table>`;
+    wrap.querySelectorAll('[data-view-in]').forEach(b=>b.onclick=()=>viewDoc('in',b.dataset.viewIn));
+  };
+  el.querySelector('#iKw').oninput=e=>{
+    if(e.isComposing) return;
+    inFilter.kw=e.target.value;
+    if(window.__inT) clearTimeout(window.__inT);
+    window.__inT=setTimeout(paint,180);
+  };
   el.querySelector('#iNew').onclick=()=>{ if(!ws.length){toast('请先在仓库管理里新增仓库','err');return;} newDoc('in'); };
-  el.querySelector('#iExport').onclick=()=>exportDocs('in',docs);
+  el.querySelector('#iExport').onclick=()=>exportDocs('in',DB.stockIn.filter(d=>d.storeId===currentStoreId).slice(0,40));
   el.querySelector('#iTmpl').onclick=()=>downloadDocTemplate('in');
   el.querySelector('#iImp').onclick=()=>el.querySelector('#iFile').click();
   el.querySelector('#iFile').onchange=e=>{
     const f=e.target.files&&e.target.files[0]; e.target.value='';
     if(f) importDoc('in',f);
   };
-  el.querySelectorAll('[data-view-in]').forEach(b=>b.onclick=()=>viewDoc('in',b.dataset.viewIn));
+  paint();
 }
 
 /* ---------- 出库 ---------- */
@@ -1767,6 +1845,7 @@ function newPurchase(){
         amount:Number(document.getElementById('pcAmt').value)||0,
         note:document.getElementById('pcNote').value.trim()
       });
+      if(!confirm(`确认记录这笔采购？\n\n${rec.date} · ${rec.supplier||'无供应商'}\n${name} ${qu(rec.qty,rec.unit)} · ¥${money(rec.amount)}\n\n采购台账只记账，不增加库存。`)) return;
       DB.purchases.unshift(rec); log('新增采购',name+' ¥'+(rec.amount||0));
       save(); closeModal(); render(); toast('已记录');
     };
@@ -1927,8 +2006,10 @@ function newDoc(kind){
     render2();
     const addProduct=p=>{
       if(items.find(i=>i.pid===p.id)){ toast('已在单内，可直接改数量'); return; }
-      items.push({pid:p.id,qty:1,cost:p.cost||0,exp:''}); render2();
+      const autoExp=(isIn&&p.shelfLife)?addDays(today(),p.shelfLife):'';
+      items.push({pid:p.id,qty:1,cost:p.cost||0,exp:autoExp}); render2();
       document.getElementById('docSearch').value=''; document.getElementById('docPick').innerHTML='';
+      if(autoExp) toast('已按保质期 '+p.shelfLife+' 天带出到期日 '+autoExp);
     };
     const search=document.getElementById('docSearch');
     const showPick=()=>{
@@ -1966,6 +2047,22 @@ function newDoc(kind){
       const whId=whs.value, date=document.getElementById('docDate').value||today();
       const whStore=wh(whId)?.storeId||currentStoreId;
       const note=document.getElementById('docNote').value.trim();
+      const dept=isIn?'':document.getElementById('docDept').value;
+      if(!isIn){
+        for(const i of items){
+          if(qtyOf(whId,i.pid)<i.qty){
+            toast('「'+prod(i.pid).name+'」库存不足，可出 '+qu(qtyOf(whId,i.pid),uOf(prod(i.pid))),'err'); return;
+          }
+        }
+      }
+      const sum=[`仓库：${wh(whId)?.name||whLabel(wh(whId))}`,
+        `日期：${date}`,
+        `${items.length} 项商品：`,
+        ...items.map(i=>'  · '+(prod(i.pid)?.name||'')+'  '+qu(i.qty,uOf(prod(i.pid)))),
+        isIn?`入库金额：¥${money(items.reduce((a,i)=>a+(Number(i.cost)||0)*i.qty,0))}${document.getElementById('docSup').value.trim()?'\n供应商：'+document.getElementById('docSup').value.trim():''}`
+           :`领用部门：${dept}`,
+        `经手：${CUR.name}`].join('\n');
+      if(!confirm(`确认提交这张${isIn?'入库':'出库'}单？\n\n${sum}\n\n确认后库存立即变动，不能直接撤回。`)) return;
       if(isIn){
         const sup=document.getElementById('docSup').value.trim();
         const doc={id:uid('in'),no:nextNo('in'),storeId:whStore,whId,date:date+' '+nowStr().slice(11),
@@ -1986,14 +2083,9 @@ function newDoc(kind){
           to:staffOfStore(whStore,'inbound').map(u=>u.id)});
         doc.items.forEach(i=>checkLowStock(whId,i.pid,doc.no));
       }else{
-        for(const i of items){
-          if(qtyOf(whId,i.pid)<i.qty){
-            toast('「'+prod(i.pid).name+'」库存不足，可出 '+qu(qtyOf(whId,i.pid),uOf(prod(i.pid))),'err'); return;
-          }
-        }
-        const dept=document.getElementById('docDept').value;
+        const dept2=document.getElementById('docDept').value;
         const doc={id:uid('out'),no:nextNo('out'),storeId:whStore,whId,date:date+' '+nowStr().slice(11),
-          user:CUR.name,dept,note,
+          user:CUR.name,dept:dept2||dept,note,
           outBy:CUR.name,outById:CUR.id,outByRole:roleOf(CUR)?.name||'',
           items:items.map(i=>({pid:i.pid,qty:i.qty,unit:prod(i.pid)?.unit||''})),void:false};
         doc.items.forEach(i=>setQty(whId,i.pid,-i.qty));
@@ -2069,7 +2161,7 @@ function viewDoc(kind,id){
 
 /* ---------- 库存查询 ---------- */
 let stockFilter={kw:'',wh:'',cat:''};
-function viewStock(el){
+function stockRows(){
   const ws=whsOf(currentStoreId);
   const rows=[];
   DB.products.forEach(p=>{
@@ -2078,44 +2170,72 @@ function viewStock(el){
       if(stockFilter.wh&&w.id!==stockFilter.wh) return;
       if(stockFilter.cat&&p.cat!==stockFilter.cat) return;
       const kw=stockFilter.kw.trim();
-      if(kw&&!(p.name.includes(kw)||p.barcodes.some(b=>b.includes(kw))||p.code.includes(kw))) return;
+      if(kw&&!(p.name.includes(kw)||p.barcodes.some(b=>b.includes(kw))||(p.code||'').includes(kw))) return;
       if(q<=0&&stockFilter.wh!==''&&!kw) return;
       rows.push({p,w,q,cost:DB.stock[stockKey(w.id,p.id)]?.cost??p.cost});
     });
   });
+  return rows;
+}
+function viewStock(el){
+  const ws=whsOf(currentStoreId);
   const cats=[...new Set(DB.products.map(p=>p.cat))];
   el.innerHTML=`
     <div class="page-head"><h2>库存查询</h2><span class="sp"></span>
       <button class="btn ghost sm" id="stExport">导出 Excel</button></div>
     <div class="toolbar">
-      <input class="input" id="sKw" placeholder="名称 / 条码 / 编码" value="${esc(stockFilter.kw)}">
+      <input class="input" id="sKw" placeholder="名称 / 条码 / 编码" value="${esc(stockFilter.kw)}" autocomplete="off">
       <button class="btn ghost sm" id="sScan">📷 扫码</button>
       <select class="inp" id="sWh"><option value="">全部仓库</option>
         ${ws.map(w=>`<option value="${w.id}" ${stockFilter.wh===w.id?'selected':''}>${esc(w.name)}</option>`).join('')}</select>
       <select class="inp" id="sCat"><option value="">全部分类</option>
         ${cats.map(c=>`<option ${stockFilter.cat===c?'selected':''}>${esc(c)}</option>`).join('')}</select>
     </div>
-    <div class="tbl-wrap"><table>
-      <thead><tr><th>商品</th><th>仓库</th><th class="num">库存</th><th class="num">进价</th><th class="num">金额</th><th>状态</th><th>效期</th><th></th></tr></thead>
+    <div class="tbl-wrap" id="stWrap"></div>`;
+  /* 只重画表格：手机输入时不重建输入框，避免输入法闪退 */
+  const paint=()=>{
+    const rows=stockRows();
+    const wrap=document.getElementById('stWrap'); if(!wrap) return;
+    wrap.innerHTML=`<table>
+      <thead><tr><th>商品</th><th>仓库</th><th class="num">库存</th><th class="num">进价</th><th class="num">金额</th><th class="num">保质期</th><th>状态</th><th>最近到期</th><th></th></tr></thead>
       <tbody>${rows.length?rows.map(r=>{const bs=batchesOf(r.w.id,r.p.id);const ef=bs.filter(b=>b.exp).sort((a,b)=>a.exp<b.exp?-1:1)[0];
         const dl=ef?daysLeft(ef.exp):null;
         return `<tr>
         <td><b>${esc(r.p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc(r.p.cat||'')}</div></td>
         <td>${esc(r.w.name)}</td><td class="num">${qu(r.q,uOf(r.p))}</td>
         <td class="num">¥${money(r.cost)}</td><td class="num">¥${money(r.q*r.cost)}</td>
+        <td class="num">${r.p.shelfLife?r.p.shelfLife+' 天':'<span style="color:#CFC4B6">—</span>'}</td>
         <td>${r.q<r.p.safe?'<span class="tag warn">偏低</span>':'<span class="tag ok">正常</span>'}</td>
-        <td>${ef?(dl<0?`<span class="tag err">过期${Math.abs(dl)}天</span>`:dl<=7?`<span class="tag warn">${esc(ef.exp)}</span>`:`<span style="font-size:11.5px;color:#7A6A5C">${esc(ef.exp)}</span>`) + (bs.length>1?`<div style="font-size:10.5px;color:#A99C8F">${bs.length} 个批次</div>`:''):'<span style="color:#CFC4B6">—</span>'}</td>
+        <td>${ef?(dl<0?`<span class="tag err">过期${Math.abs(dl)}天</span>`:dl<=7?`<span class="tag warn">${esc(ef.exp)} · 剩${dl}天</span>`:`<span style="font-size:11.5px;color:#7A6A5C">${esc(ef.exp)} · 剩${dl}天</span>`) + (bs.length>1?`<div style="font-size:10.5px;color:#A99C8F">${bs.length} 个批次</div>`:''):'<span style="color:#CFC4B6">—</span>'}</td>
         <td><button class="btn ghost sm" data-flow="${r.p.id}|${r.w.id}">流水</button></td></tr>`;}).join('')
-      :`<tr><td colspan="8"><div class="empty"><span class="big">☰</span>没有匹配的库存记录</div></td></tr>`}</tbody>
-    </table></div>`;
-  el.querySelector('#sKw').oninput=e=>{stockFilter.kw=e.target.value; render();};
-  el.querySelector('#sWh').onchange=e=>{stockFilter.wh=e.target.value; render();};
-  el.querySelector('#sCat').onchange=e=>{stockFilter.cat=e.target.value; render();};
-  el.querySelector('#sScan').onclick=()=>openScanner(code=>{stockFilter.kw=code; render();});
-  el.querySelector('#stExport').onclick=()=>exportStock(rows);
-  el.querySelectorAll('[data-flow]').forEach(b=>b.onclick=()=>{
-    const [pid,whId]=b.dataset.flow.split('|'); flowOf(pid,whId);
-  });
+      :`<tr><td colspan="9"><div class="empty"><span class="big">☰</span>没有匹配的库存记录</div></td></tr>`}</tbody></table>`;
+    wrap.querySelectorAll('[data-flow]').forEach(b=>b.onclick=()=>{
+      const [pid,whId]=b.dataset.flow.split('|'); flowOf(pid,whId);
+    });
+  };
+  const kwEl=el.querySelector('#sKw');
+  kwEl.oninput=e=>{
+    if(e.isComposing) return;                       // 中文输入法组字中不刷新
+    stockFilter.kw=e.target.value;
+    if(window.__stT) clearTimeout(window.__stT);
+    window.__stT=setTimeout(paint,180);
+  };
+  el.querySelector('#sWh').onchange=e=>{stockFilter.wh=e.target.value; paint();};
+  el.querySelector('#sCat').onchange=e=>{stockFilter.cat=e.target.value; paint();};
+  el.querySelector('#sScan').onclick=()=>openScanner(code=>{stockFilter.kw=code; if(kwEl) kwEl.value=code; paint();});
+  el.querySelector('#stExport').onclick=()=>exportStock(stockRows());
+  paint();
+}
+function priceFlow(pid){
+  const p=prod(pid); if(!p) return [];
+  const list=[];
+  DB.stockIn.filter(d=>!d.void).forEach(d=>d.items.filter(i=>i.pid===pid).forEach(i=>list.push({
+    date:d.date,no:d.no,supplier:d.supplier||'',user:d.user,qty:i.qty,cost:Number(i.cost)||0,unit:i.unit||p.unit||''
+  })));
+  list.sort((a,b)=>(a.date||'')<(b.date||'')?-1:1);
+  let prev=null;
+  list.forEach(x=>{ x.prev=prev; prev=x.cost; });
+  return list.reverse();                            // 最新在上
 }
 function flowOf(pid,whId){
   const p=prod(pid), w=wh(whId);
@@ -2138,14 +2258,28 @@ function flowOf(pid,whId){
   list.sort((a,b)=>a.time<b.time?1:-1);
   let bal=qtyOf(whId,pid);
   list.forEach(x=>{ x.bal=bal; bal=Math.round((bal-x.q)*1000)/1000; });
+  const prices=priceFlow(pid);
   modal('出入库流水 · '+p.name,`
-    <div style="font-size:12.5px;color:#7A6A5C;margin-bottom:10px">${esc(w.name)} · 当前结存 ${qu(qtyOf(whId,pid),uOf(p))}</div>
+    <div style="font-size:12.5px;color:#7A6A5C;margin-bottom:10px">${esc(w.name)} · 当前结存 ${qu(qtyOf(whId,pid),uOf(p))} · 当前均价 ¥${money(DB.stock[stockKey(whId,pid)]?.cost??p.cost)}</div>
     <div class="tbl-wrap"><table><thead><tr><th>时间</th><th>类型</th><th>单号</th><th class="num">数量（${esc(p.unit||'单位')}）</th><th class="num">结存（${esc(p.unit||'单位')}）</th><th>经手</th></tr></thead>
       <tbody>${list.length?list.map(x=>`<tr><td>${fmtDate(x.time)}</td>
         <td>${x.type}</td><td style="font-family:ui-monospace,monospace;font-size:12px">${esc(x.no)}</td>
         <td class="num" style="color:${x.q>0?'#1F7A4D':'#B02A1D'}">${x.q>0?'+':''}${qty(x.q)} ${esc(p.unit||'')}</td>
         <td class="num">${qty(x.bal)} ${esc(p.unit||'')}</td><td>${esc(x.user)}</td></tr>`).join('')
         :'<tr><td colspan="6"><div class="empty">暂无流水</div></td></tr>'}</tbody></table></div>
+    <h3 style="margin:16px 0 8px;font-size:14px">进货价格流水<span style="font-size:11.5px;color:#7A6A5C;margin-left:8px">看每次进价和上次差多少</span></h3>
+    <div class="tbl-wrap"><table><thead><tr><th>日期</th><th>单号</th><th>供应商</th><th class="num">数量</th><th class="num">进价</th><th class="num">较上次</th></tr></thead>
+      <tbody>${prices.length?prices.slice(0,12).map(x=>{
+        const d=x.prev==null?null:(x.cost-x.prev);
+        const pct=x.prev?((x.cost-x.prev)/x.prev*100):0;
+        return `<tr><td>${fmtDate(x.date)}</td>
+          <td style="font-family:ui-monospace,monospace;font-size:12px">${esc(x.no)}</td>
+          <td>${esc(x.supplier||'-')}</td>
+          <td class="num">${qu(x.qty,x.unit)}</td>
+          <td class="num"><b>¥${money(x.cost)}</b></td>
+          <td class="num">${d==null?'<span style="color:#A99C8F">首次</span>':Math.abs(d)<0.005?'<span style="color:#A99C8F">持平</span>':
+            `<span style="color:${d>0?'#B02A1D':'#1F7A4D'}">${d>0?'↑':'↓'} ¥${money(Math.abs(d))}${x.prev?`（${pct>0?'+':''}${pct.toFixed(1)}%）`:''}</span>`}</td></tr>`;
+      }).join(''):'<tr><td colspan="6"><div class="empty tight">还没有进货记录，入库后这里会显示每次进价的变化</div></td></tr>'}</tbody></table></div>
     <div class="modal-foot"><button class="btn ghost" data-close>关闭</button></div>`,()=>{});
 }
 
@@ -2216,6 +2350,10 @@ function startStocktake(ws){
       const items=Object.keys(state).map(pid=>({pid,book:qtyOf(whId,pid),real:state[pid],diff:Math.round((state[pid]-qtyOf(whId,pid))*1000)/1000}))
         .filter(i=>i.diff!==0);
       if(!items.length){ toast('没有差异，无需调整','err'); return; }
+      const stSum=`${whLabel(wh(whId))}\n盘盈 ${items.filter(i=>i.diff>0).length} 项 · 盘亏 ${items.filter(i=>i.diff<0).length} 项\n`+
+        items.slice(0,8).map(i=>'  · '+prod(i.pid).name+'  账面→实际  '+qu(i.book,uOf(prod(i.pid)))+' → '+qu(i.real,uOf(prod(i.pid)))).join('\n')+
+        (items.length>8?`\n  … 共 ${items.length} 项`:'');
+      if(!confirm('确认提交盘点？\n\n'+stSum+'\n\n确认后按实际数量调整库存。')) return;
       const doc={id:uid('st'),no:nextNo('st'),storeId:currentStoreId,whId,date:nowStr(),user:CUR.name,items,void:false};
       items.forEach(i=>setQty(whId,i.pid,i.diff));
       DB.stocktakes.unshift(doc); log('盘点',doc.no+' 盘盈'+items.filter(i=>i.diff>0).length+'项 盘亏'+items.filter(i=>i.diff<0).length+'项');
@@ -2386,6 +2524,8 @@ function newTransfer(ws){
       if(from===to){ toast('调出与调入仓库不能相同','err'); return; }
       if(!items.length){ toast('请添加商品','err'); return; }
       for(const i of items){ if(qtyOf(from,i.pid)<i.qty){ toast('「'+prod(i.pid).name+'」调出仓库存不足','err'); return; } }
+      const trSum=`${whLabel(wh(from))} → ${whLabel(wh(to))}\n共 ${items.length} 项：\n`+items.map(i=>'  · '+prod(i.pid).name+'  '+qu(i.qty,uOf(prod(i.pid)))).join('\n');
+      if(!confirm('确认提交这张调拨单？\n\n'+trSum+'\n\n确认后两仓库存立即变动。')) return;
       const doc={id:uid('tr'),no:nextNo('tr'),storeId:currentStoreId,fromWh:from,toWh:to,date:nowStr(),user:CUR.name,items:items.map(i=>({pid:i.pid,qty:i.qty}))};
       items.forEach(i=>{
         const fromCost=DB.stock[stockKey(from,i.pid)]?.cost??prod(i.pid).cost;
@@ -2413,9 +2553,12 @@ function viewBarcode(el){
   const list=DB.products.filter(p=>(!cat||(p.cat||'其他')===cat)&&(!kw||p.name.includes(kw)||p.barcodes.some(b=>b.includes(kw))));
   const catCount=cat?DB.products.filter(p=>(p.cat||'其他')===cat).length:0;
   const noBar=DB.products.filter(p=>!(p.barcodes&&p.barcodes[0])).length;
+  const dups=dupBarcodeGroups();
+  const dupCount=dups.reduce((a,g)=>a+g.list.length-1,0);
   const gr=sheetGrid();
   el.innerHTML=`
     <div class="page-head"><h2>条码工具</h2><span class="sp"></span>
+      ${dupCount?`<button class="btn danger sm" id="bFix">修复重复条码（${dupCount}）</button>`:''}
       <button class="btn ghost sm" id="bFill">补全缺失条码</button>
       <button class="btn ghost sm" id="bPng">A4 PNG（多选）</button>
       <button class="btn ghost sm" id="bSvg">A4 SVG（多选）</button>
@@ -2432,7 +2575,7 @@ function viewBarcode(el){
     <div class="card"><h3>预览（已选 ${barSel.size} 个）<span class="tag gray" style="margin-left:8px">A4 横向 ${gr.cols}×${gr.rows} · 每张 ${LB_W}×${LB_H}mm · 间距 ${SH_GX}mm</span></h3>
       <div class="label-grid" id="labelGrid"></div>
       <div style="font-size:11.5px;color:#A99C8F;margin-top:10px">预览仅供核对；导出与打印走 A4 横版，一行 ${gr.cols} 张，标签之间留 ${SH_GX}mm 白，扫码不会串码。</div></div>
-    <div class="card"><h3>商品列表${cat?` · ${esc(cat)}`:''}${noBar?`<span class="tag warn" style="margin-left:8px">${noBar} 个缺条码</span>`:''}</h3>
+    <div class="card"><h3>商品列表${cat?` · ${esc(cat)}`:''}${noBar?`<span class="tag warn" style="margin-left:8px">${noBar} 个缺条码</span>`:''}${dupCount?`<span class="tag err" style="margin-left:8px">${dupCount} 个条码重复</span>`:''}</h3>
       ${list.length?list.map(p=>`<div class="list-item">
         <input type="checkbox" data-bsel="${p.id}" ${barSel.has(p.id)?'checked':''} style="width:18px;height:18px">
         <div class="g"><b>${esc(p.name)}</b><small>${esc(p.cat||'其他')} · ${esc((p.barcodes&&p.barcodes[0])||'无条码')}</small></div>
@@ -2453,6 +2596,12 @@ function viewBarcode(el){
       if(s) hold.appendChild(s);
       else hold.innerHTML='<div class="ps" style="color:#B02A1D">条码生成失败</div>';
     });
+  };
+  const fixBtn=el.querySelector('#bFix');
+  if(fixBtn) fixBtn.onclick=()=>{
+    if(!confirm('重复条码会让标签重样、扫码串货。\n\n确定给重复的商品重新生成店内条码？已有标签需要重打。')) return;
+    const n=fixDupBarcodes();
+    render(); toast(n?`已修复 ${n} 个重复条码`:'没有需要修复的');
   };
   el.querySelector('#bKw').oninput=e=>{viewBarcode.kw=e.target.value; render();};
   el.querySelector('#bCat').onchange=e=>{viewBarcode.cat=e.target.value; render();};
@@ -2705,8 +2854,10 @@ function sheetPngPages(items,dpi){
 }
 function selectedLabelItems(){
   if(!barSel.size){ toast('请先勾选商品','err'); return null; }
-  const arr=[...barSel].map(id=>prod(id)).filter(Boolean).map(p=>({code:codeOf(p),name:p.name}));
-  if(!arr.length){ toast('没有可导出的商品','err'); return null; }
+  const raw=[...barSel].map(id=>prod(id)).filter(Boolean).map(p=>({code:codeOf(p),name:p.name}));
+  if(!raw.length){ toast('没有可导出的商品','err'); return null; }
+  const arr=uniqLabelItems(raw);
+  if(arr.length<raw.length) toast('有 '+(raw.length-arr.length)+' 张重复条码已自动跳过');
   return arr;
 }
 function downloadSheetSvg(){
@@ -2722,11 +2873,46 @@ function downloadSheetPng(){
   toast('已导出 A4 标签 '+items.length+' 张（300dpi）');
 }
 /* 按分类直接导出整版（不依赖勾选） */
+/* 条码重复：同一码对应多个商品会导致标签重复、扫码串码 */
+function dupBarcodeGroups(){
+  const map={};
+  DB.products.forEach(p=>{
+    const c=(p.barcodes&&p.barcodes[0])||'';
+    if(!c) return;
+    (map[c]=map[c]||[]).push(p);
+  });
+  return Object.keys(map).filter(c=>map[c].length>1).map(c=>({code:c,list:map[c]}));
+}
+function fixDupBarcodes(){
+  const groups=dupBarcodeGroups();
+  if(!groups.length){ toast('没有重复条码',''); return 0; }
+  let n=0;
+  groups.forEach(g=>{
+    g.list.slice(1).forEach(p=>{
+      const code=nextAutoCode();
+      p.barcodes=[code]; p.code=code.slice(-6); n++;
+    });
+  });
+  if(n){ save(); log('修复重复条码','重新生成 '+n+' 个'); }
+  return n;
+}
+/* 导出前按条码去重，避免同一张标签刷两遍 */
+function uniqLabelItems(items){
+  const seen=new Set(), out=[];
+  (items||[]).forEach(x=>{
+    const k=String(x.code);
+    if(seen.has(k)) return;
+    seen.add(k); out.push(x);
+  });
+  return out;
+}
 function downloadA4(items,label){
-  const pages=sheetPngPages(items,300);
+  const uniq=uniqLabelItems(items);
+  const skipped=(items||[]).length-uniq.length;
+  const pages=sheetPngPages(uniq,300);
   const tag=(label||'分类');
   pages.forEach((cv,i)=>cv.toBlob(b=>saveBlob(b,'条码A4_'+tag+'_'+today().replace(/-/g,'')+(pages.length>1?'_P'+(i+1):'')+'.png'),'image/png'));
-  toast('已导出「'+tag+'」'+items.length+' 张，共 '+pages.length+' 页 A4（300dpi）');
+  toast('已导出「'+tag+'」'+uniq.length+' 张，共 '+pages.length+' 页 A4（300dpi）'+(skipped?`，跳过重复条码 ${skipped} 张`:''));
 }
 function downloadOne(id){ downloadLabelPng(id); }
 function doPrint(){
@@ -2947,19 +3133,19 @@ function exportProducts(list){
 }
 
 /* ---------- 商品模板下载 / 批量导入 ---------- */
-const IMP_HEADERS=['商品名称','分类','单位','库存','进价','售价','条码','安全库存'];
+const IMP_HEADERS=['商品名称','分类','单位','库存','进价','售价','条码','安全库存','保质期天数'];
 function downloadDishTemplate(){
   if(!hasXLSX()){ toast('Excel 组件加载中，请稍后或检查网络','err'); return; }
   const sample=[
-    ['手切羔羊卷','肉类','斤',12,38,68,'6901234500028',20],
-    ['精品肥牛','肉类','斤',8,32,58,'',15],
-    ['鲜毛肚','内脏','斤',5,18,42,'',10],
-    ['宽粉','主食','份',30,4,12,'',30],
-    ['酸梅汤','酒水','扎',24,6,28,'',12]
+    ['手切羔羊卷','肉类','斤',12,38,68,'6901234500028',20,90],
+    ['精品肥牛','肉类','斤',8,32,58,'',15,120],
+    ['鲜毛肚','内脏','斤',5,18,42,'',10,7],
+    ['宽粉','主食','份',30,4,12,'',30,180],
+    ['酸梅汤','酒水','扎',24,6,28,'',12,365]
   ];
   const rows=[IMP_HEADERS,...sample];
   const ws=XLSX.utils.aoa_to_sheet(rows);
-  ws['!cols']=[{wch:18},{wch:10},{wch:8},{wch:8},{wch:8},{wch:8},{wch:20},{wch:10}];
+  ws['!cols']=[{wch:18},{wch:10},{wch:8},{wch:8},{wch:8},{wch:8},{wch:20},{wch:10},{wch:12}];
   const wb=XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb,ws,'商品');
   const tips=[
@@ -2970,9 +3156,10 @@ function downloadDishTemplate(){
     ['4. 「条码」可留空——留空的话系统会自动生成 69 开头的 13 位店内条码，导入完就能直接打印标签。'],
     ['5. 「进价 / 售价」只填数字，不要带 ¥ 符号；进价是成本核算依据。'],
     ['6. 「库存」填导入时的现有数量，会记到本店第一个仓库；已有商品重复导入不会覆盖库存，只更新资料。'],
-    ['7. 「安全库存」低于这个数会在「库存预警」里提醒，并给库管发消息。'],
-    ['8. 已经有同一个条码或同名同单位的商品，会被更新而不是重复添加。'],
-    ['9. 示例的 5 行导入前删掉，或保留当测试。']
+    ['7. 「保质期天数」填数字（如 90、180），入库时能自动算到期日；不填就不做效期跟踪。'],
+    ['8. 「安全库存」低于这个数会在「库存预警」里提醒，并给库管发消息。'],
+    ['9. 已经有同一个条码或同名同单位的商品，会被更新而不是重复添加。'],
+    ['10. 示例的 5 行导入前删掉，或保留当测试。']
   ];
   XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(tips),'填写说明');
   XLSX.writeFile(wb,'商品导入模板.xlsx');
@@ -3003,9 +3190,17 @@ function importDishes(file){
         price:idxAny('售价','价格','单价','金额'),
         safe:idxAny('安全库存','安全','预警'),
         qty:(()=>{ const ex=r.findIndex(h=>h&&['库存','当前库存','初始库存','现存','数量'].includes(h)); if(ex>=0) return ex;
-                   return r.findIndex(h=>h&&h.includes('库存')&&!h.includes('安全')); })()}; break; }
+                   return r.findIndex(h=>h&&h.includes('库存')&&!h.includes('安全')); })(),
+        life:(()=>{ const ex=r.findIndex(h=>h&&(h.includes('保质期')||h==='效期'||h==='保质天数')); return ex; })()}; break; }
     }
     if(hi<0){ toast('没找到表头，请用「下载模板」的格式填写','err'); return; }
+    const dataRows=rows.slice(hi+1).filter(r=>{
+      const nm=map.name>=0?String(r[map.name]||'').trim():'';
+      const br=map.bar>=0?String(r[map.bar]||'').trim():'';
+      return nm||br;
+    });
+    if(!dataRows.length){ toast('表格里没有商品数据','err'); return; }
+    if(!confirm(`确认导入商品？\n\n共 ${dataRows.length} 行，同条码或同名商品会更新资料，新商品按「库存」列写入本店第一个仓库。\n导入后立即生效。`)) return;
     let added=0, updated=0, skipped=0, autoGen=0, stocked=0;
     rows.slice(hi+1).forEach(r=>{
       const g=k=>map[k]>=0&&map[k]!=null?String(r[map[k]]||'').trim():'';
@@ -3018,18 +3213,20 @@ function importDishes(file){
       const cost=Number(String(g('cost')).replace(/[¥￥,\s]/g,''))||0;
       const price=Number(String(g('price')).replace(/[¥￥,\s]/g,''))||0;
       const safe=Number(String(g('safe')).replace(/[^0-9.]/g,''))||0;
+      const life=Number(String(g('life')).replace(/[^0-9.]/g,''))||0;
       let target=null;
       if(bar) target=DB.products.find(p=>p.barcodes.includes(bar));
       if(!target) target=DB.products.find(p=>p.name===name);
       if(target){
         target.cat=cat||target.cat; target.unit=unit||target.unit;
         if(cost) target.cost=cost; if(price) target.price=price; if(safe) target.safe=safe;
+        if(life) target.shelfLife=life;
         if(bar&&!target.barcodes.includes(bar)) target.barcodes.push(bar);
         if(!(target.barcodes&&target.barcodes[0])){ ensureBarcode(target); autoGen++; }
         updated++;
       }else{
         const np={id:uid('pd'),name,cat,spec:'',unit,
-          barcodes:bar?[bar]:[], code:bar?bar.slice(-6):'', safe,cost,price,createdAt:nowStr()};
+          barcodes:bar?[bar]:[], code:bar?bar.slice(-6):'', safe,cost,price,shelfLife:life,createdAt:nowStr()};
         if(!bar){ const auto=ensureBarcode(np); np.code=auto.slice(-6); autoGen++; }
         DB.products.unshift(np);
         const q0=Number(String(g('qty')).replace(/[^0-9.]/g,''))||0;
