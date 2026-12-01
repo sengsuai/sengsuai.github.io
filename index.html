@@ -153,6 +153,37 @@ tr:last-child td{border-bottom:0}
 .form-row.two{grid-template-columns:1fr 1fr}
 .form-row.three{grid-template-columns:1fr 1fr 1fr}
 @media (max-width:560px){.form-row.three{grid-template-columns:1fr 1fr}}
+/* ---------- 小屏：表单单列、表格改卡片，不用左右滑 ---------- */
+@media (max-width:760px){
+  .form-row.two,.form-row.three{grid-template-columns:1fr}
+  .toolbar{gap:6px}
+  .toolbar .input{flex:1 1 100%;min-width:0;width:100%}
+  .toolbar select{flex:1 1 calc(50% - 6px);min-width:0}
+  .page-head{flex-wrap:wrap}
+  .page-head h2{font-size:18px}
+  .tbl-wrap{overflow-x:visible;border:0;background:transparent}
+  .mtable{background:transparent;border-radius:0}
+  .mtable thead{display:none}
+  .mtable tbody,.mtable tr{display:block}
+  .mtable tr{background:#fff;border:1px solid var(--line);border-radius:12px;margin:0 0 8px;padding:8px 10px}
+  .mtable tr.plain{border:0;background:transparent;padding:0}
+  .mtable td{display:flex;justify-content:space-between;align-items:center;gap:10px;border:0;padding:4px 0;
+    white-space:normal;text-align:right;font-size:12.5px}
+  .mtable td[data-th]:not(.plain):before{content:attr(data-th);color:#7A6A5C;font-size:11.5px;flex:0 0 auto;text-align:left}
+  .mtable tr.plain td:before{content:none}
+  .mtable td:empty{display:none}
+  .mtable td:first-child{display:block;text-align:left;padding-bottom:6px;border-bottom:1px dashed #F1EAE0;margin-bottom:4px}
+  .mtable td:first-child:before{display:none}
+  .mtable td.ck{display:flex;justify-content:flex-start;border-bottom:0;padding:0 0 4px;margin:0}
+  .mtable td.ck:before{display:none}
+  .mtable td.ck input{width:18px;height:18px}
+  .mtable td.title{display:block;text-align:left;border-bottom:1px dashed #F1EAE0;padding-bottom:6px;margin-bottom:4px}
+  .mtable td.title:before{display:none}
+  .mtable td:last-child{justify-content:flex-end}
+  .mtable td .btn{padding:4px 8px}
+  .mtable td .qty-cell{justify-content:flex-end}
+  th,td{padding:8px}
+}
 .modal-foot{display:flex;gap:8px;margin-top:14px}
 .modal-foot .btn{flex:1}
 
@@ -887,8 +918,22 @@ function batchesOf(whId,pid){
 function addBatch(whId,pid,qty,o){
   if(!(qty>0)) return;
   DB.batches=DB.batches||[];
+  const no=o.no||'';
+  /* 期初（第一次录入库存）和后来的入库单分开放，批次能看出货是哪一批 */
+  let src=o.src;
+  if(!src) src=(no==='期初'||no==='期初导入'||no==='库存调整')?'期初':(no?'入库':'其他');
   DB.batches.push({id:uid('bt'),whId,pid,qty:Math.round(qty*1000)/1000,qty0:Math.round(qty*1000)/1000,
-    prod:o.prod||'',exp:o.exp||'',no:o.no||'',date:nowStr()});
+    prod:o.prod||'',exp:o.exp||'',no,src,date:nowStr()});
+}
+/* 批次拆分：期初 / 入库各多少 */
+function batchSplit(whId,pid){
+  const bs=batchesOf(whId,pid);
+  let init=0, inn=0, other=0;
+  bs.forEach(b=>{
+    const s=b.src||((b.no==='期初'||b.no==='期初导入')?'期初':(b.no?'入库':'其他'));
+    if(s==='期初') init+=b.qty; else if(s==='入库') inn+=b.qty; else other+=b.qty;
+  });
+  return {init:Math.round(init*1000)/1000, in:Math.round(inn*1000)/1000, other:Math.round(other*1000)/1000, count:bs.length};
 }
 function consumeBatches(whId,pid,q){
   let left=q; const moved=[];
@@ -1191,6 +1236,25 @@ function openMenu(){
 }
 
 /* ---------- 渲染分发 ---------- */
+/* 给表格每个单元格写上列名，窄屏时折成一张张卡片（只靠 CSS 切换，桌面不变） */
+function decorateTables(root){
+  const scope=root||document;
+  scope.querySelectorAll('table').forEach(t=>{
+    const head=t.querySelector('thead');
+    if(!head) return;
+    const ths=[...head.querySelectorAll('th')].map(th=>th.textContent.trim().replace(/（.*?）/g,'').trim());
+    t.classList.add('mtable');
+    t.querySelectorAll('tbody tr').forEach(tr=>{
+      if(tr.children.length<=1){ tr.classList.add('plain'); return; }
+      [...tr.children].forEach((td,i)=>{
+        const h=ths[i];
+        if(h) td.setAttribute('data-th',h);
+        if(td.querySelector('input[type=checkbox]')&&!td.textContent.trim()) td.classList.add('ck');
+        if(td.querySelector('b')) td.classList.add('title');
+      });
+    });
+  });
+}
 function render(){
   const v=document.getElementById('view');
   if(!currentStoreId){
@@ -1201,6 +1265,7 @@ function render(){
     inbound:viewInbound,outbound:viewOutbound,purchase:viewPurchase,stock:viewStock,stocktake:viewStocktake,alerts:viewAlerts,
     transfer:viewTransfer,barcode:viewBarcode,users:viewUsers,logs:viewLogs,settings:viewSettings}[currentView]||viewDashboard;
   v.innerHTML=''; fn(v);
+  decorateTables(v);
 }
 
 /* ---------- 工作台 ---------- */
@@ -1705,6 +1770,7 @@ function viewInbound(el){
       }).join(''):`<tr><td colspan="9"><div class="empty"><span class="big">↓</span>${kw2?'没有匹配的入库单':'还没有入库单，点右上角新建'}</div></td></tr>`}</tbody>
     </table>`;
     wrap.querySelectorAll('[data-view-in]').forEach(b=>b.onclick=()=>viewDoc('in',b.dataset.viewIn));
+    decorateTables(wrap);
   };
   el.querySelector('#iKw').oninput=e=>{
     if(e.isComposing) return;
@@ -1976,6 +2042,7 @@ function newDoc(kind){
     box.querySelectorAll('[data-c]').forEach(inp=>inp.onchange=e=>{items[+e.target.dataset.c].cost=Number(e.target.value)||0;});
     box.querySelectorAll('[data-e]').forEach(inp=>inp.onchange=e=>{items[+e.target.dataset.e].exp=e.target.value;});
     box.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{items.splice(+b.dataset.del,1); render2();});
+    decorateTables(box);
   };
   modal(isIn?'新建入库单':'新建出库单',`
     <div class="form-row two">
@@ -2200,9 +2267,10 @@ function viewStock(el){
       <thead><tr><th>商品</th><th>仓库</th><th class="num">库存</th><th class="num">进价</th><th class="num">金额</th><th class="num">保质期</th><th>状态</th><th>最近到期</th><th></th></tr></thead>
       <tbody>${rows.length?rows.map(r=>{const bs=batchesOf(r.w.id,r.p.id);const ef=bs.filter(b=>b.exp).sort((a,b)=>a.exp<b.exp?-1:1)[0];
         const dl=ef?daysLeft(ef.exp):null;
+        const sp=batchSplit(r.w.id,r.p.id);
         return `<tr>
         <td><b>${esc(r.p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc(r.p.cat||'')}</div></td>
-        <td>${esc(r.w.name)}</td><td class="num">${qu(r.q,uOf(r.p))}</td>
+        <td>${esc(r.w.name)}</td><td class="num">${qu(r.q,uOf(r.p))}${(sp.init>0&&sp.in>0)?`<div style="font-size:10.5px;color:#A99C8F">期初 ${qty(sp.init)} · 入库 ${qty(sp.in)}</div>`:''}</td>
         <td class="num">¥${money(r.cost)}</td><td class="num">¥${money(r.q*r.cost)}</td>
         <td class="num">${r.p.shelfLife?r.p.shelfLife+' 天':'<span style="color:#CFC4B6">—</span>'}</td>
         <td>${r.q<r.p.safe?'<span class="tag warn">偏低</span>':'<span class="tag ok">正常</span>'}</td>
@@ -2212,6 +2280,7 @@ function viewStock(el){
     wrap.querySelectorAll('[data-flow]').forEach(b=>b.onclick=()=>{
       const [pid,whId]=b.dataset.flow.split('|'); flowOf(pid,whId);
     });
+    decorateTables(wrap);
   };
   const kwEl=el.querySelector('#sKw');
   kwEl.oninput=e=>{
@@ -2259,8 +2328,19 @@ function flowOf(pid,whId){
   let bal=qtyOf(whId,pid);
   list.forEach(x=>{ x.bal=bal; bal=Math.round((bal-x.q)*1000)/1000; });
   const prices=priceFlow(pid);
+  const bs=batchesOf(whId,pid).sort((a,b)=>(a.exp||'9999-99-99')<(b.exp||'9999-99-99')?-1:1);
+  const bsTag=b=>{ const s=b.src||((b.no==='期初'||b.no==='期初导入')?'期初':(b.no?'入库':'其他'));
+    return s==='期初'?'<span class="tag gray">期初</span>':s==='入库'?'<span class="tag ok">入库</span>':'<span class="tag gray">其他</span>'; };
   modal('出入库流水 · '+p.name,`
     <div style="font-size:12.5px;color:#7A6A5C;margin-bottom:10px">${esc(w.name)} · 当前结存 ${qu(qtyOf(whId,pid),uOf(p))} · 当前均价 ¥${money(DB.stock[stockKey(whId,pid)]?.cost??p.cost)}</div>
+    <h3 style="margin:0 0 8px;font-size:14px">当前批次<span style="font-size:11.5px;color:#7A6A5C;margin-left:8px">期初录入的库存和后续入库分开列</span></h3>
+    <div class="tbl-wrap"><table><thead><tr><th>批次</th><th>类型</th><th class="num">剩余</th><th>到期日</th><th>来源单号</th></tr></thead>
+      <tbody>${bs.length?bs.map(b=>`<tr><td style="font-family:ui-monospace,monospace;font-size:12px">${esc((b.no||'—')+(b.date?' · '+(b.date||'').slice(5,16):''))}</td>
+        <td>${bsTag(b)}</td><td class="num">${qu(b.qty,uOf(p))}</td>
+        <td>${b.exp?esc(b.exp)+`<span style="font-size:11px;color:#A99C8F"> · 剩${daysLeft(b.exp)}天</span>`:'<span style="color:#CFC4B6">无到期日</span>'}</td>
+        <td>${esc(b.no||'期初手工录入')}</td></tr>`).join('')
+        :'<tr><td colspan="5"><div class="empty tight">没有在库批次</div></td></tr>'}</tbody></table></div>
+    <h3 style="margin:16px 0 8px;font-size:14px">出入库流水</h3>
     <div class="tbl-wrap"><table><thead><tr><th>时间</th><th>类型</th><th>单号</th><th class="num">数量（${esc(p.unit||'单位')}）</th><th class="num">结存（${esc(p.unit||'单位')}）</th><th>经手</th></tr></thead>
       <tbody>${list.length?list.map(x=>`<tr><td>${fmtDate(x.time)}</td>
         <td>${x.type}</td><td style="font-family:ui-monospace,monospace;font-size:12px">${esc(x.no)}</td>
@@ -3838,6 +3918,7 @@ function modal(title,html,onMount){
   m.classList.add('on');
   m.querySelectorAll('[data-close]').forEach(b=>b.onclick=closeModal);
   m.querySelector('.mask').onclick=closeModal;
+  decorateTables(m);
   if(onMount) onMount();
 }
 function closeModal(){
