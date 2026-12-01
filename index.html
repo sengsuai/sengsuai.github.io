@@ -185,6 +185,21 @@ tr:last-child td{border-bottom:0}
   th,td{padding:8px}
 }
 .modal-foot{display:flex;gap:8px;margin-top:14px}
+/* 应用内确认弹窗 */
+.ask-body{font-size:13px;line-height:1.9;white-space:pre-wrap;color:#3A2E25;background:#FDF9F4;
+  border:1px solid #F1EAE0;border-radius:10px;padding:10px 12px;max-height:46vh;overflow:auto}
+.ask-tip{font-size:12px;color:#B02A1D;margin-top:8px;line-height:1.7}
+/* 单号里的商品明细（多了折叠） */
+.doc-items{text-align:left;min-width:0}
+.doc-items .di-brief{font-size:11.5px;color:#5A4B3F;white-space:normal;line-height:1.7}
+.doc-items .di-sub{font-size:11px;color:#A99C8F;line-height:1.6}
+td.doc-cell{text-align:left}
+.mtable td.doc-cell{display:block;text-align:left}
+.lnk{border:0;background:none;color:#8C6A3F;font-size:11.5px;cursor:pointer;padding:2px 0;text-decoration:underline}
+.di-full{margin-top:4px}
+.di{display:flex;justify-content:space-between;gap:10px;font-size:11.5px;color:#3A2E25;padding:2px 0;border-bottom:1px dotted #F1EAE0}
+.di:last-child{border-bottom:0}
+.mtable .di{display:flex}
 .modal-foot .btn{flex:1}
 
 /* ---------- 扫码 ---------- */
@@ -821,7 +836,7 @@ function renderCloudCard(){
       const t=box.querySelector('#ghTok').value.trim();
       if(!t){ toast('先填 GitHub Token','err'); return; }
       cloudSet({token:t,backend:'gist'});
-      if(!confirm('把本机当前数据传到云端？')) return;
+      if(!(await askConfirm('上传到云端？','把本机当前数据传到云端，覆盖云端现有内容。',{ok:'上传',danger:true}))) return;
       await cloudCreate();
     };
     box.querySelector('#ghConnect').onclick=async()=>{
@@ -860,7 +875,7 @@ function bindCloudButtons(box,isGist){
   if(up) up.onclick=async()=>{ toast('正在上传…'); const ok=await cloudPush(true); if(ok) toast('已上传到云端'); renderCloudCard(); };
   if(down) down.onclick=async()=>{ await cloudPull(false); };
   if(force) force.onclick=async()=>{
-    if(!confirm('用云端数据覆盖本机？本机当前数据会先留一份快照。')) return;
+    if(!(await askConfirm('用云端数据覆盖本机？','本机当前数据会先留一份快照，然后整体换成云端数据。',{ok:'覆盖本机',danger:true}))) return;
     await cloudPull(true);
   };
   if(auto) auto.onclick=()=>{ cloudSet({auto:!cloudCfg().auto}); renderCloudCard(); };
@@ -869,8 +884,8 @@ function bindCloudButtons(box,isGist){
     if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(g).then(()=>toast('Gist ID 已复制')).catch(()=>toast(g));
     else toast(g);
   };
-  if(off) off.onclick=()=>{
-    if(!confirm('断开后停止自动同步（本地数据保留，云端数据不删）。下次要恢复，点「Supabase 数据库」重新保存连接即可。')) return;
+  if(off) off.onclick=async()=>{
+    if(!(await askConfirm('断开云端同步？','断开后停止自动同步，本地数据保留、云端数据不删。下次要恢复，点「Supabase 数据库」重新保存连接即可。',{ok:'断开'}))) return;
     cloudSet({enable:false,auto:false}); toast('已断开'); renderCloudCard();
   };
 }
@@ -882,7 +897,7 @@ async function cloudPullConnect(){
       renderCloudCard(); return;
     }
     const n=remote.products.length;
-    if(confirm('云端已有数据（'+n+' 个商品）。\n\n确定 = 下载云端数据到本机\n取消 = 保持本机数据不变')){
+    if(await askConfirm('云端已有数据（'+n+' 个商品）','确定 = 下载云端数据到本机\n取消 = 保持本机数据不变',{ok:'下载云端数据'})){
       applyRemote(remote);
       toast('已下载云端数据');
       if(CUR){ renderStoreSel(); render(); } else { init(); }
@@ -989,9 +1004,9 @@ function roleOf(u){ return DB.roles.find(r=>r.id===u.roleId); }
 function isAdminUser(){ return !!CUR&&CUR.roleId==='role_admin'; }
 /* 商品删除权限（管理员 / 店长） */
 function canDeleteProduct(){ return !!CUR&&(CUR.roleId==='role_admin'||CUR.roleId==='role_manager'); }
-function deleteProduct(id){
+async function deleteProduct(id){
   const p=prod(id); if(!p) return;
-  if(!confirm('删除后不可恢复，确定删除「'+p.name+'」？')) return;
+  if(!(await askConfirm('删除商品「'+p.name+'」','删除后商品、库存记录和保质期批次都会一起清掉，不能恢复。',{ok:'删除',danger:true}))) return;
   DB.products=DB.products.filter(x=>x.id!==id);
   Object.keys(DB.stock).forEach(k=>{ if(k.endsWith('|'+id)) delete DB.stock[k]; });
   DB.batches=(DB.batches||[]).filter(b=>b.pid!==id);
@@ -999,10 +1014,11 @@ function deleteProduct(id){
   log('删除商品',p.name); save(); render(); toast('已删除');
 }
 /* 批量删除商品 */
-function deleteProducts(ids){
+async function deleteProducts(ids){
   const list=(ids||[]).map(prod).filter(Boolean);
   if(!list.length) return;
-  if(!confirm('删除后不可恢复，确定删除选中的 '+list.length+' 个商品？')) return;
+  const names=list.slice(0,8).map(p=>'· '+p.name).join('\n')+(list.length>8?`\n… 共 ${list.length} 个`:'');
+  if(!(await askConfirm('删除选中的 '+list.length+' 个商品？',names+'\n\n删除后库存记录和保质期批次都会一起清掉，不能恢复。',{ok:'全部删除',danger:true}))) return;
   ids.forEach(id=>{
     DB.products=DB.products.filter(x=>x.id!==id);
     Object.keys(DB.stock).forEach(k=>{ if(k.endsWith('|'+id)) delete DB.stock[k]; });
@@ -1557,7 +1573,7 @@ function editProduct(id){
       const cur=document.getElementById('fBar').value.trim();
       document.getElementById('fBar').value=cur?(cur+','+code):code;
     });
-    document.getElementById('fSave').onclick=()=>{
+    document.getElementById('fSave').onclick=async()=>{
       const name=document.getElementById('fName').value.trim();
       if(!name){ toast('请填写商品名称','err'); return; }
       let cat=document.getElementById('fCat').value;
@@ -1577,6 +1593,7 @@ function editProduct(id){
         shelfLife:Number(document.getElementById('fLife').value)||0,
         createdAt:p.createdAt||nowStr()
       };
+      let initQty=0, initWhId='', editWhId='', editQty=null;
       if(!id){
         const q0=Number(document.getElementById('fInitQty').value)||0;
         const wsel0=document.getElementById('fInitWh');
@@ -1585,7 +1602,8 @@ function editProduct(id){
           '保质期：'+(obj.shelfLife?obj.shelfLife+' 天':'未填'),
           '安全库存：'+obj.safe+unit,
           '初始库存：'+(q0>0?q0+unit+(wh0?'（记入 '+wh0.name+'）':''):'0（不建期初）')].join('\n');
-        if(!confirm('确认新增这个商品？\n\n'+txt+'\n\n保存后商品会立即出现在商品管理和库存查询里。')) return;
+        if(!(await askConfirm('确认新增商品「'+name+'」', txt+'\n\n保存后商品会立即出现在商品管理和库存查询里。',{ok:'确认新增'}))) return;
+        initQty=q0; initWhId=wh0?wh0.id:'';
       }else{
         const qEl0=document.getElementById('fEditQty'), wsel1=document.getElementById('fEditWh');
         const nowQ0=wsel1&&wsel1.value?qtyOf(wsel1.value,id):0;
@@ -1596,16 +1614,16 @@ function editProduct(id){
           '售价：¥'+money(obj.price),'保质期：'+(obj.shelfLife?obj.shelfLife+' 天':'未填'),
           '安全库存：'+obj.safe+unit,
           '库存调整：'+(Math.abs(newQ0-nowQ0)>0.0001?nowQ0+' → '+newQ0+unit+(wsel1?'（'+whLabel(wh(wsel1.value))+'）':''):'不变')].join('\n');
-        if(!confirm('确认保存商品修改？\n\n'+txt)) return;
+        if(!(await askConfirm('确认保存商品修改？', txt,{ok:'保存修改'}))) return;
+        editWhId=wsel1&&wsel1.value?wsel1.value:'';
+        editQty=qEl0?newQ0:null;
       }
       if(id){
         DB.products[DB.products.findIndex(x=>x.id===id)]=obj;
-        const wsel=document.getElementById('fEditWh');
-        const whId=wsel&&wsel.value;
-        const qEl=document.getElementById('fEditQty');
-        if(whId&&qEl){
+        const whId=editWhId;
+        if(whId&&editQty!=null){
           const nowQ=qtyOf(whId,obj.id);
-          const newQ=Math.max(0,Math.round((Number(qEl.value)||0)*1000)/1000);
+          const newQ=Math.max(0,Math.round(Number(editQty)*1000)/1000);
           const delta=Math.round((newQ-nowQ)*1000)/1000;
           if(Math.abs(delta)>0.0001){
             setQty(whId,obj.id,delta,{silent:true});
@@ -1617,14 +1635,11 @@ function editProduct(id){
         log('修改商品',obj.name+' · '+obj.cat+' · 进价'+obj.cost);
       }else{
         DB.products.unshift(obj);
-        const q=Number(document.getElementById('fInitQty').value)||0;
-        const wsel=document.getElementById('fInitWh');
-        const whId=wsel&&wsel.value;
-        if(q>0&&whId){
-          const k=stockKey(whId,obj.id);
-          DB.stock[k]={qty:Math.round(q*1000)/1000,cost};
-          addBatch(whId,obj.id,q,{no:'期初'});
-          log('新增商品',obj.name+' 初始库存 '+q+obj.unit);
+        if(initQty>0&&initWhId){
+          const k=stockKey(initWhId,obj.id);
+          DB.stock[k]={qty:Math.round(initQty*1000)/1000,cost};
+          addBatch(initWhId,obj.id,initQty,{no:'期初'});
+          log('新增商品',obj.name+' 初始库存 '+initQty+obj.unit);
         }else{
           log('新增商品',obj.name+' · 进价'+obj.cost);
         }
@@ -1725,6 +1740,33 @@ function editWh(id){
 /* ---------- 入库 ---------- */
 /* ---------- 入库 ---------- */
 let inFilter={kw:''};
+/* 入库/出库单列表里的商品明细：默认显示前 3 项，多了折叠可展开 */
+function docItemsHtml(d){
+  const items=(d.items||[]).map(i=>{ const p=prod(i.pid)||{}; return {name:p.name||'已删商品',q:i.qty,u:i.unit||uOf(p)}; });
+  if(!items.length) return '<div class="doc-items"><div class="di-sub">无明细</div></div>';
+  const cnt=items.length, sum=items.reduce((a,i)=>a+(Number(i.q)||0),0);
+  const brief=items.slice(0,3).map(i=>esc(i.name)+' '+qu(i.q,i.u)).join('、')+(cnt>3?` 等 ${cnt} 项`:'');
+  return `<div class="doc-items">
+    <div class="di-brief">${brief}</div>
+    ${cnt>1?`<div class="di-sub">共 ${cnt} 项 · 合计 ${qu(sum)}</div>`:''}
+    ${cnt>3?`<button class="lnk" type="button" data-exp="${esc(d.id)}">展开全部</button>
+    <div class="di-full" data-full="${esc(d.id)}" style="display:none">
+      ${items.map(i=>`<div class="di"><span>${esc(i.name)}</span><b>${qu(i.q,i.u)}</b></div>`).join('')}
+    </div>`:''}
+  </div>`;
+}
+function bindDocExpand(root){
+  if(!root) return;
+  root.querySelectorAll('[data-exp]').forEach(b=>{
+    b.onclick=ev=>{
+      ev.stopPropagation();
+      const box=root.querySelector('[data-full="'+b.dataset.exp+'"]');
+      const open=box.style.display!=='none';
+      box.style.display=open?'none':'';
+      b.textContent=open?'展开全部':'收起';
+    };
+  });
+}
 function viewInbound(el){
   const ws=whsOf(currentStoreId).filter(w=>w.active);
   const kw=(inFilter.kw||'').trim();
@@ -1759,17 +1801,17 @@ function viewInbound(el){
     wrap.innerHTML=`<table>
       <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>供应商</th><th class="num">品类/数量（各单位）</th><th class="num">金额</th><th>经手人</th><th>状态</th><th></th></tr></thead>
       <tbody>${list.length?list.map(d=>{
-        const cnt=d.items.length, q=d.items.reduce((a,i)=>a+i.qty,0);
         return `<tr>
           <td style="font-family:ui-monospace,monospace">${esc(d.no)}</td>
           <td>${esc(wh(d.whId)?.name||'-')}</td><td>${fmtDate(d.date)}</td><td>${esc(d.supplier||'-')}</td>
-          <td class="num">${cnt} / ${qty(q)}</td><td class="num">¥${money(d.total)}</td>
+          <td class="doc-cell">${docItemsHtml(d)}</td><td class="num">¥${money(d.total)}</td>
           <td>${esc(d.user)}</td>
           <td>${d.void?'<span class="tag gray">已作废</span>':'<span class="tag ok">已入库</span>'}</td>
           <td><button class="btn ghost sm" data-view-in="${d.id}">明细</button></td></tr>`;
       }).join(''):`<tr><td colspan="9"><div class="empty"><span class="big">↓</span>${kw2?'没有匹配的入库单':'还没有入库单，点右上角新建'}</div></td></tr>`}</tbody>
     </table>`;
     wrap.querySelectorAll('[data-view-in]').forEach(b=>b.onclick=()=>viewDoc('in',b.dataset.viewIn));
+    bindDocExpand(wrap);
     decorateTables(wrap);
   };
   el.querySelector('#iKw').oninput=e=>{
@@ -1805,7 +1847,7 @@ function viewOutbound(el){
       <tbody>${docs.length?docs.map(d=>`<tr>
           <td style="font-family:ui-monospace,monospace">${esc(d.no)}</td>
           <td>${esc(wh(d.whId)?.name||'-')}</td><td>${fmtDate(d.date)}</td><td>${esc(d.dept||'-')}</td>
-          <td class="num">${d.items.length} / ${qty(d.items.reduce((a,i)=>a+i.qty,0))}</td>
+          <td class="doc-cell">${docItemsHtml(d)}</td>
           <td>${esc(d.outBy||d.approver||d.user)}</td>
           <td>${d.void?'<span class="tag gray">已作废</span>':'<span class="tag ok">已出库</span>'}</td>
           <td><button class="btn ghost sm" data-view-out="${d.id}">明细</button></td></tr>`).join('')
@@ -1820,6 +1862,7 @@ function viewOutbound(el){
     if(f) importDoc('out',f);
   };
   el.querySelectorAll('[data-view-out]').forEach(b=>b.onclick=()=>viewDoc('out',b.dataset.viewOut));
+  bindDocExpand(el);
 }
 
 /* ---------- 采购台账 ---------- */
@@ -1877,9 +1920,9 @@ function viewPurchase(el){
     const f=e.target.files&&e.target.files[0]; e.target.value='';
     if(f) importPurchase(f);
   };
-  el.querySelectorAll('[data-pdel]').forEach(b=>b.onclick=()=>{
+  el.querySelectorAll('[data-pdel]').forEach(b=>b.onclick=async()=>{
     const r=DB.purchases.find(x=>x.id===b.dataset.pdel); if(!r) return;
-    if(!confirm('删除「'+r.name+'」这条采购记录？')) return;
+    if(!(await askConfirm('删除采购记录「'+r.name+'」','这笔记录会从采购台账移除，不能恢复。',{ok:'删除',danger:true}))) return;
     DB.purchases=DB.purchases.filter(x=>x.id!==r.id);
     log('删除采购',r.name); save(); render(); toast('已删除');
   });
@@ -1900,7 +1943,7 @@ function newPurchase(){
     <div class="field"><label>备注</label><input class="input" id="pcNote" placeholder="选填"></div>
     <div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn" id="pcOk">保存</button></div>`,()=>{
     document.getElementById('pcName').focus();
-    document.getElementById('pcOk').onclick=()=>{
+    document.getElementById('pcOk').onclick=async()=>{
       const name=document.getElementById('pcName').value.trim();
       if(!name){ toast('请填写采购物品','err'); return; }
       const rec=purchaseRec({
@@ -1911,7 +1954,9 @@ function newPurchase(){
         amount:Number(document.getElementById('pcAmt').value)||0,
         note:document.getElementById('pcNote').value.trim()
       });
-      if(!confirm(`确认记录这笔采购？\n\n${rec.date} · ${rec.supplier||'无供应商'}\n${name} ${qu(rec.qty,rec.unit)} · ¥${money(rec.amount)}\n\n采购台账只记账，不增加库存。`)) return;
+      if(!(await askConfirm('确认记录这笔采购？',
+        `${rec.date} · ${rec.supplier||'无供应商'}\n${name} ${qu(rec.qty,rec.unit)} · ¥${money(rec.amount)}\n\n采购台账只记账，不增加库存。`,
+        {ok:'记录'}))) return;
       DB.purchases.unshift(rec); log('新增采购',name+' ¥'+(rec.amount||0));
       save(); closeModal(); render(); toast('已记录');
     };
@@ -2108,12 +2153,13 @@ function newDoc(kind){
       const p=findByCode(code);
       if(p) addProduct(p); else toast('未找到该条码的商品','err');
     });
-    document.getElementById('docSave').onclick=()=>{
+    document.getElementById('docSave').onclick=async()=>{
       if(!items.length){ toast('请先添加商品','err'); return; }
       items.forEach(i=>{ if(i.qty<=0) i.qty=1; });
       const whId=whs.value, date=document.getElementById('docDate').value||today();
       const whStore=wh(whId)?.storeId||currentStoreId;
       const note=document.getElementById('docNote').value.trim();
+      const sup=isIn?document.getElementById('docSup').value.trim():'';
       const dept=isIn?'':document.getElementById('docDept').value;
       if(!isIn){
         for(const i of items){
@@ -2126,12 +2172,11 @@ function newDoc(kind){
         `日期：${date}`,
         `${items.length} 项商品：`,
         ...items.map(i=>'  · '+(prod(i.pid)?.name||'')+'  '+qu(i.qty,uOf(prod(i.pid)))),
-        isIn?`入库金额：¥${money(items.reduce((a,i)=>a+(Number(i.cost)||0)*i.qty,0))}${document.getElementById('docSup').value.trim()?'\n供应商：'+document.getElementById('docSup').value.trim():''}`
+        isIn?`入库金额：¥${money(items.reduce((a,i)=>a+(Number(i.cost)||0)*i.qty,0))}${sup?'\n供应商：'+sup:''}`
            :`领用部门：${dept}`,
         `经手：${CUR.name}`].join('\n');
-      if(!confirm(`确认提交这张${isIn?'入库':'出库'}单？\n\n${sum}\n\n确认后库存立即变动，不能直接撤回。`)) return;
+      if(!(await askConfirm(`确认提交${isIn?'入库':'出库'}单？`, sum+'\n\n确认后库存立即变动，不能直接撤回。',{ok:'提交'}))) return;
       if(isIn){
-        const sup=document.getElementById('docSup').value.trim();
         const doc={id:uid('in'),no:nextNo('in'),storeId:whStore,whId,date:date+' '+nowStr().slice(11),
           user:CUR.name,userName:CUR.name,supplier:sup,note,
           items:items.map(i=>({pid:i.pid,qty:i.qty,cost:i.cost,exp:i.exp||'',unit:prod(i.pid)?.unit||''})),void:false};
@@ -2150,9 +2195,8 @@ function newDoc(kind){
           to:staffOfStore(whStore,'inbound').map(u=>u.id)});
         doc.items.forEach(i=>checkLowStock(whId,i.pid,doc.no));
       }else{
-        const dept2=document.getElementById('docDept').value;
         const doc={id:uid('out'),no:nextNo('out'),storeId:whStore,whId,date:date+' '+nowStr().slice(11),
-          user:CUR.name,dept:dept2||dept,note,
+          user:CUR.name,dept:dept,note,
           outBy:CUR.name,outById:CUR.id,outByRole:roleOf(CUR)?.name||'',
           items:items.map(i=>({pid:i.pid,qty:i.qty,unit:prod(i.pid)?.unit||''})),void:false};
         doc.items.forEach(i=>setQty(whId,i.pid,-i.qty));
@@ -2170,11 +2214,11 @@ function newDoc(kind){
 }
 
 /* 删除整张单据（仅管理员）：库存回滚后把单据从记录里移除 */
-function deleteStockDoc(kind,id){
+async function deleteStockDoc(kind,id){
   if(!isAdminUser()){ toast('只有管理员可以删除单据','err'); return; }
   const arr=kind==='in'?DB.stockIn:DB.stockOut;
   const d=arr.find(x=>x.id===id); if(!d) return;
-  if(!confirm('删除后单据记录会被移除、库存自动回滚，且不可恢复。确定删除 '+d.no+'？')) return;
+  if(!(await askConfirm('删除单据 '+d.no+'？','单据记录会被移除，库存自动回滚，不能恢复。',{ok:'删除单据',danger:true}))) return;
   if(!d.void){
     if(kind==='in'){
       d.items.forEach(i=>setQty(d.whId,i.pid,-i.qty));
@@ -2215,8 +2259,8 @@ function viewDoc(kind,id){
     const dl=document.getElementById('docDel');
     if(dl) dl.onclick=()=>deleteStockDoc(kind,id);
     const v=document.getElementById('docVoid');
-    if(v) v.onclick=()=>{
-      if(!confirm('作废后库存会被回滚，确定？')) return;
+    if(v) v.onclick=async()=>{
+      if(!(await askConfirm('作废单据 '+d.no+'？','作废后这张单据的库存变动会被回滚，记录仍保留为作废状态。',{ok:'作废',danger:true}))) return;
       d.void=true;
       if(kind==='in') d.items.forEach(i=>setQty(d.whId,i.pid,-i.qty));
       else d.items.forEach(i=>setQty(d.whId,i.pid,i.qty));
@@ -2425,7 +2469,7 @@ function startStocktake(ws){
     });
     document.getElementById('tkWh').onchange();
     draw();
-    document.getElementById('tkSave').onclick=()=>{
+    document.getElementById('tkSave').onclick=async()=>{
       const whId=document.getElementById('tkWh').value;
       const items=Object.keys(state).map(pid=>({pid,book:qtyOf(whId,pid),real:state[pid],diff:Math.round((state[pid]-qtyOf(whId,pid))*1000)/1000}))
         .filter(i=>i.diff!==0);
@@ -2433,7 +2477,7 @@ function startStocktake(ws){
       const stSum=`${whLabel(wh(whId))}\n盘盈 ${items.filter(i=>i.diff>0).length} 项 · 盘亏 ${items.filter(i=>i.diff<0).length} 项\n`+
         items.slice(0,8).map(i=>'  · '+prod(i.pid).name+'  账面→实际  '+qu(i.book,uOf(prod(i.pid)))+' → '+qu(i.real,uOf(prod(i.pid)))).join('\n')+
         (items.length>8?`\n  … 共 ${items.length} 项`:'');
-      if(!confirm('确认提交盘点？\n\n'+stSum+'\n\n确认后按实际数量调整库存。')) return;
+      if(!(await askConfirm('确认提交盘点？', stSum+'\n\n确认后按实际数量调整库存。',{ok:'提交盘点'}))) return;
       const doc={id:uid('st'),no:nextNo('st'),storeId:currentStoreId,whId,date:nowStr(),user:CUR.name,items,void:false};
       items.forEach(i=>setQty(whId,i.pid,i.diff));
       DB.stocktakes.unshift(doc); log('盘点',doc.no+' 盘盈'+items.filter(i=>i.diff>0).length+'项 盘亏'+items.filter(i=>i.diff<0).length+'项');
@@ -2599,13 +2643,13 @@ function newTransfer(ws){
     };
     document.getElementById('trScan').onclick=()=>openScanner(code=>{ const p=findByCode(code); if(p) add(p); else toast('未找到','err'); });
     document.getElementById('trFrom').onchange=draw;
-    document.getElementById('trSave').onclick=()=>{
+    document.getElementById('trSave').onclick=async()=>{
       const from=document.getElementById('trFrom').value, to=document.getElementById('trTo').value;
       if(from===to){ toast('调出与调入仓库不能相同','err'); return; }
       if(!items.length){ toast('请添加商品','err'); return; }
       for(const i of items){ if(qtyOf(from,i.pid)<i.qty){ toast('「'+prod(i.pid).name+'」调出仓库存不足','err'); return; } }
       const trSum=`${whLabel(wh(from))} → ${whLabel(wh(to))}\n共 ${items.length} 项：\n`+items.map(i=>'  · '+prod(i.pid).name+'  '+qu(i.qty,uOf(prod(i.pid)))).join('\n');
-      if(!confirm('确认提交这张调拨单？\n\n'+trSum+'\n\n确认后两仓库存立即变动。')) return;
+      if(!(await askConfirm('确认提交调拨单？', trSum+'\n\n确认后两仓库存立即变动。',{ok:'提交调拨'}))) return;
       const doc={id:uid('tr'),no:nextNo('tr'),storeId:currentStoreId,fromWh:from,toWh:to,date:nowStr(),user:CUR.name,items:items.map(i=>({pid:i.pid,qty:i.qty}))};
       items.forEach(i=>{
         const fromCost=DB.stock[stockKey(from,i.pid)]?.cost??prod(i.pid).cost;
@@ -2678,8 +2722,8 @@ function viewBarcode(el){
     });
   };
   const fixBtn=el.querySelector('#bFix');
-  if(fixBtn) fixBtn.onclick=()=>{
-    if(!confirm('重复条码会让标签重样、扫码串货。\n\n确定给重复的商品重新生成店内条码？已有标签需要重打。')) return;
+  if(fixBtn) fixBtn.onclick=async()=>{
+    if(!(await askConfirm('修复重复条码？','重复条码会让标签重样、扫码串货。系统会按商品名重新生成店内条码，已有标签需要重打。',{ok:'重新生成'}))) return;
     const n=fixDupBarcodes();
     render(); toast(n?`已修复 ${n} 个重复条码`:'没有需要修复的');
   };
@@ -3075,9 +3119,9 @@ function editUser(id){
       clampStore(); renderStoreSel(); render(); toast('已保存');
     };
     const d=document.getElementById('uDel');
-    if(d) d.onclick=()=>{
+    if(d) d.onclick=async()=>{
       if(u.account==='admin'){ toast('默认管理员不能删除','err'); return; }
-      if(!confirm('确定删除该用户？')) return;
+      if(!(await askConfirm('删除用户「'+u.name+'」？','该账号会被移除，不能再登录，不能恢复。',{ok:'删除',danger:true}))) return;
       DB.users=DB.users.filter(x=>x.id!==id); log('删除用户',u.name); save(); closeModal(); render(); toast('已删除');
     };
   });
@@ -3179,11 +3223,11 @@ function viewSettings(el){
   document.getElementById('bkFile').onchange=e=>{
     const f=e.target.files[0]; if(!f) return;
     const fr=new FileReader();
-    fr.onload=()=>{
+    fr.onload=async()=>{
       try{
         const obj=JSON.parse(fr.result);
         if(!obj.products||!obj.stores) throw new Error('格式不对');
-        if(!confirm('导入会覆盖本机现有数据，确定？')) return;
+        if(!(await askConfirm('导入备份文件？','会用这份备份覆盖本机现有数据，现有内容不保留。',{ok:'覆盖导入',danger:true}))) return;
         DB=obj; save();
         currentStoreId=(DB.stores[0]||{}).id;
         localStorage.setItem(KEY+'_store',currentStoreId);
@@ -3245,10 +3289,10 @@ function downloadDishTemplate(){
   XLSX.writeFile(wb,'商品导入模板.xlsx');
 }
 function normHeader(s){ return String(s||'').replace(/\s|（.*?）|\(.*?\)/g,'').trim(); }
-function importDishes(file){
+async function importDishes(file){
   if(!hasXLSX()){ toast('Excel 组件未加载（需联网），请稍后重试','err'); return; }
   const fr=new FileReader();
-  fr.onload=()=>{
+  fr.onload=async()=>{
     let rows;
     try{
       const wb=XLSX.read(new Uint8Array(fr.result),{type:'array'});
@@ -3280,7 +3324,7 @@ function importDishes(file){
       return nm||br;
     });
     if(!dataRows.length){ toast('表格里没有商品数据','err'); return; }
-    if(!confirm(`确认导入商品？\n\n共 ${dataRows.length} 行，同条码或同名商品会更新资料，新商品按「库存」列写入本店第一个仓库。\n导入后立即生效。`)) return;
+    if(!(await askConfirm('确认导入商品？',`共 ${dataRows.length} 行。同条码或同名商品会更新资料，新商品按「库存」列写入本店第一个仓库，导入后立即生效。`,{ok:'导入'}))) return;
     let added=0, updated=0, skipped=0, autoGen=0, stocked=0;
     rows.slice(hi+1).forEach(r=>{
       const g=k=>map[k]>=0&&map[k]!=null?String(r[map[k]]||'').trim():'';
@@ -3924,6 +3968,26 @@ function modal(title,html,onMount){
 function closeModal(){
   document.getElementById('modal').classList.remove('on');
   document.getElementById('modalPanel').innerHTML='';
+}
+/* 应用内确认弹窗（替代浏览器自带 confirm）。用法：if(!(await askConfirm('标题', '正文', {ok:'确认'}))) return; */
+function askConfirm(title,text,opt){
+  opt=opt||{};
+  return new Promise(resolve=>{
+    let done=false;
+    const finish=v=>{ if(done) return; done=true; closeModal(); resolve(v); };
+    modal(title,
+      '<div class="ask-body">'+esc(text||'')+'</div>'+
+      (opt.tip?'<div class="ask-tip">'+esc(opt.tip)+'</div>':'')+
+      '<div class="modal-foot"><button class="btn ghost" id="askNo">取消</button>'+
+        '<button class="btn '+(opt.danger?'danger':'')+'" id="askYes">'+esc(opt.ok||'确认')+'</button></div>',
+      ()=>{
+        document.getElementById('askYes').onclick=()=>finish(true);
+        document.getElementById('askNo').onclick=()=>finish(false);
+        document.querySelectorAll('#modalPanel [data-close]').forEach(b=>b.addEventListener('click',()=>finish(false)));
+        const mask=document.querySelector('#modal .mask');
+        if(mask) mask.onclick=()=>finish(false);
+      });
+  });
 }
 
 /* ---------- 启动 ---------- */
