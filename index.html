@@ -570,7 +570,12 @@ function load(){
   const cs=localStorage.getItem(KEY+'_store');
   currentStoreId=(DB.stores.find(x=>x.id===cs)||DB.stores[0]||{}).id;
 }
-function save(){ DB._t=Date.now(); localStorage.setItem(KEY,JSON.stringify(DB)); cloudSchedulePush(); }
+function save(){
+  DB._t=Date.now();
+  localStorage.setItem(KEY,JSON.stringify(DB));
+  if(liveOn()){ try{ markDirty(); }catch(e){} }
+  cloudSchedulePush();
+}
 
 /* =========================================================================
    云同步：把整份数据存到 GitHub Gist（私有），手机电脑各设备填同一组
@@ -688,9 +693,237 @@ async function cloudPutRaw(obj){
     body:JSON.stringify({description:'贝勒府进销存·自动同步',files:{[GFILE]:{content:JSON.stringify(obj)}}})
   });
 }
+/* 单据总数（入库/出库/采购/调拨/盘点），用来判断“谁的数据更全” */
+const DOC_KEYS=['stockIn','stockOut','purchases','transfers','stocktakes'];
+function cloudDocCount(d){
+  if(!d) return 0;
+  return DOC_KEYS.reduce((a,k)=>a+(Array.isArray(d[k])?d[k].length:0),0);
+}
+function localSummary(){
+  const d=DB||{};
+  return {p:(d.products||[]).length,d:cloudDocCount(d),t:d._t||0};
+}
+function remoteSummary(d){
+  return {p:(d&&Array.isArray(d.products)?d.products.length:0),d:cloudDocCount(d),t:(d&&d._t)||0};
+}
+/* 云端轮转快照：覆盖前把云端旧数据另存一份（3 格循环），被覆盖了还能退回 */
+async function sbSaveBak(remote){
+  try{
+    if(!remote||cloudCfg().backend!=='supabase') return;
+    const c=cloudCfg();
+    const slot=(Number(c.bakIdx||0)%3)+1;
+    const room=(c.room||SB_DEFAULT_ROOM)+'_bak'+slot;
+    const r=await sbFetch('blf_docs?room=eq.'+encodeURIComponent(room)+'&select=payload');
+    const arr=await r.json();
+    if(arr&&arr.length&&((arr[0].payload&&arr[0].payload._t)||0)>(remote._t||0)) return; // 已有更新快照
+    const h=sbHeaders(); h['Prefer']='resolution=merge-duplicates';
+    await sbFetch('blf_docs?on_conflict=room',{method:'POST',headers:h,
+      body:JSON.stringify({room,payload:remote,updated_at:new Date().toISOString()})});
+    cloudSet({bakIdx:slot});
+  }catch(e){ /* 快照失败不影响主流程 */ }
+}
+/* 读 3 格快照，返回最新的一份 */
+async function cloudSnaps(){
+  if(cloudCfg().backend!=='supabase') return [];
+  const base=cloudCfg().room||SB_DEFAULT_ROOM;
+  const out=[];
+  for(let i=1;i<=3;i++){
+    try{
+      const r=await sbFetch('blf_docs?room=eq.'+encodeURIComponent(base+'_bak'+i)+'&select=payload');
+      const arr=await r.json();
+      if(arr&&arr.length&&arr[0].payload) out.push(arr[0].payload);
+    }catch(e){}
+  }
+  return out.sort((a,b)=>((b._t||0)-(a._t||0)));
+}
 let cpushTimer=null,cpushBusy=false,pendingPush=false;
+
+/* =========================================================================
+   实时增量同步（分片存储）：一条数据存云端一行，各设备只写自己改动的那几条，
+   永远不整库覆盖；每 5 秒接收一次增量，上传 0.8 秒防抖。
+   ========================================================================= */
+const LIVE_SNAP='blf_shards_v1', LIVE_DIRTY='blf_dirty_v1';
+const ARR_SETS=['products','stores','warehouses','users','roles','notices','batches','stockIn','stockOut','purchases','transfers','stocktakes','logs'];
+let livePushTimer=null,livePushBusy=false,livePullBusy=false,liveTimer=null,liveRecv=0;
+function liveOn(){
+  const c=cloudCfg();
+  return c.backend==='supabase'&&c.auto&&c.mode==='live'&&cloudReady();
+}
+function livePrefix(){ return (cloudCfg().room||SB_DEFAULT_ROOM)+'|'; }
+function h32(s){ let h=2166136261; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=(h*16777619)>>>0; } return h.toString(36); }
+function livePrev(){ try{ return JSON.parse(localStorage.getItem(LIVE_SNAP)||'{}')||{}; }catch(e){ return {}; } }
+function liveDirty(){
+  try{ const a=JSON.parse(localStorage.getItem(LIVE_DIRTY)||'[]'); return new Set(Array.isArray(a)?a:[]); }catch(e){ return new Set(); }
+}
+function liveSaveDirty(d){ try{ localStorage.setItem(LIVE_DIRTY,JSON.stringify(Array.from(d))); }catch(e){} }
+function liveEntries(){
+  const m={};
+  const put=(k,v)=>{ if(v!==undefined&&v!==null) m[k]=v; };
+  ARR_SETS.forEach(k=>{
+    const arr=Array.isArray(DB[k])?DB[k]:[];
+    arr.forEach(x=>{ if(x&&x.id) put(k+'|'+x.id,x); });
+    put('order|'+k,arr.map(x=>x&&x.id).filter(Boolean));
+  });
+  Object.keys(DB.stock||{}).forEach(k=>put('stock|'+k,DB.stock[k]));
+  put('meta|seq',DB.seq||{});
+  return m;
+}
+/* 记下哪些条目跟上次上传的不一样（只在本地标记，不改云端） */
+function markDirty(){
+  if(!liveOn()) return;
+  const e=liveEntries(), p=livePrev(), d=liveDirty();
+  Object.keys(e).forEach(k=>{ if(p[k]!==h32(JSON.stringify(e[k]))) d.add(k); });
+  Object.keys(p).forEach(k=>{ if(e[k]===undefined) d.add(k); });
+  liveSaveDirty(d);
+}
+async function pushLive(){
+  if(!liveOn()||livePushBusy) return 0;
+  const d=liveDirty();
+  if(!d.size) return 0;
+  livePushBusy=true;
+  try{
+    const e=liveEntries(), pre=livePrefix(), now=new Date().toISOString(), rows=[];
+    d.forEach(k=>{ rows.push({room:pre+k,payload:(e[k]===undefined?{__del:1}:e[k]),updated_at:now}); });
+    for(let i=0;i<rows.length;i+=200){
+      const h=sbHeaders(); h['Prefer']='resolution=merge-duplicates,return=minimal';
+      await sbFetch('blf_docs?on_conflict=room',{method:'POST',headers:h,body:JSON.stringify(rows.slice(i,i+200))});
+    }
+    const p=livePrev(), e2=liveEntries();
+    d.forEach(k=>{ if(e2[k]===undefined) delete p[k]; else p[k]=h32(JSON.stringify(e2[k])); });
+    d.clear(); liveSaveDirty(d);
+    localStorage.setItem(LIVE_SNAP,JSON.stringify(p));
+    cloudSet({lastAt:Date.now(),lastPush:rows.length});
+    return rows.length;
+  }catch(err){ toast('上传失败：'+err.message,'err'); return 0; }
+  finally{ livePushBusy=false; }
+}
+/* 把云端分片合并进本机；返回合并条数 */
+function mergeShardRows(rows){
+  const pre=livePrefix(), d=liveDirty();
+  const e=(DB._t===0?{}:liveEntries());   // 本机是全新设备：清掉种子数据，直接按云端重建
+  let n=0;
+  rows.forEach(row=>{
+    const k=String(row.room||'').slice(pre.length);
+    if(!k||d.has(k)) return;                       // 本机还没传上去的改动，不让云端盖掉
+    if(row.payload&&row.payload.__del){ if(e[k]){ delete e[k]; n++; } }
+    else { e[k]=row.payload; n++; }
+  });
+  if(n) rebuildFromEntries(e);
+  // 只把“从云端收到的”记进已同步清单；本机独有、还没上传的仍然算待传
+  const p=livePrev();
+  rows.forEach(row=>{
+    const k=String(row.room||'').slice(pre.length);
+    if(!k||d.has(k)) return;
+    if(row.payload&&row.payload.__del) delete p[k];
+    else p[k]=h32(JSON.stringify(row.payload));
+  });
+  try{ localStorage.setItem(LIVE_SNAP,JSON.stringify(p)); }catch(err){}
+  return n;
+}
+function rebuildFromEntries(e){
+  const arr=(k)=>{
+    const order=Array.isArray(e['order|'+k])?e['order|'+k]:[];
+    const out=[], seen=new Set();
+    order.forEach(id=>{ const v=e[k+'|'+id]; if(v&&!v.__del){ out.push(v); seen.add(id); } });
+    Object.keys(e).forEach(key=>{
+      if(key.indexOf(k+'|')!==0) return;
+      const id=key.slice(k.length+1); if(seen.has(id)) return;
+      const v=e[key]; if(v&&!v.__del){ out.push(v); seen.add(id); }
+    });
+    return out;
+  };
+  ARR_SETS.forEach(k=>{ DB[k]=arr(k); });
+  const st={};
+  Object.keys(e).forEach(key=>{ if(key.indexOf('stock|')===0){ const v=e[key]; if(v&&!v.__del) st[key.slice(6)]=v; } });
+  DB.stock=st;
+  if(e['meta|seq']&&!e['meta|seq'].__del) DB.seq=e['meta|seq'];
+  DB._t=DB._t||Date.now();   // 有数据了，别再当“全新空设备”
+  saveLocalOnly();
+  if(document.activeElement&&/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)){
+    window.__renderLater=true;                      // 正在输入，别打断输入法
+  }else{
+    try{ renderStoreSel(); render(); }catch(err){}
+  }
+}
+function saveLocalOnly(){ try{ localStorage.setItem(KEY,JSON.stringify(DB)); }catch(e){} }
+async function pullLive(silent){
+  if(!liveOn()||livePullBusy) return 0;
+  livePullBusy=true;
+  try{
+    const pre=livePrefix();
+    const last=cloudCfg().lastPull;
+    const since=last?new Date(Date.parse(last)-3000).toISOString():null;
+    let all=[],off=0;
+    for(let round=0;round<8;round++){
+      let q='blf_docs?room=like.'+encodeURIComponent(pre+'*').replace(/%2A/g,'*')+
+            '&select=room,payload,updated_at&order=updated_at.asc&limit=1000&offset='+off+
+            (since?'&updated_at=gte.'+encodeURIComponent(since):'');
+      const r=await sbFetch(q);
+      const rows=await r.json();
+      all=all.concat(rows);
+      if(rows.length<1000) break;
+      off+=1000;
+    }
+    const merged=all.length?mergeShardRows(all):0;
+    const newest=all.length?all[all.length-1].updated_at:null;
+    cloudSet({lastPull:newest||last||null,lastRecv:all.length});
+    liveRecv=all.length;
+    return merged;
+  }catch(err){ if(!silent) toast('接收失败：'+err.message,'err'); return -1; }
+  finally{ livePullBusy=false; }
+}
+async function startLiveSync(){
+  if(!cloudReady()) return;
+  const c=cloudCfg();
+  if(c.mode!=='live'){
+    // 旧模式：只有整库同步，没有分片
+    const pre=livePrefix();
+    let has=false;
+    try{
+      const r=await sbFetch('blf_docs?room=like.'+encodeURIComponent(pre+'*').replace(/%2A/g,'*')+'&select=room&limit=1');
+      const a=await r.json(); has=a.length>0;
+    }catch(e){ return; }
+    if(!has) return;                      // 没迁移过，先不启动
+  }
+  await pullLive(true);
+  if(liveTimer) clearInterval(liveTimer);
+  liveTimer=setInterval(()=>{
+    if(document.visibilityState!=='visible') return;
+    pullLive(true).then(n=>{ if(n>0) pushLive().catch(()=>{}); });   // 先把别人的合并进来，再把自己没传的传上去
+  },5000);
+}
+function stopLiveSync(){ if(liveTimer){ clearInterval(liveTimer); liveTimer=null; } }
+/* 首次把本地整库拆成云端分片（只新增行，不删任何已有数据） */
+async function migrateToLive(){
+  if(!cloudReady()){ toast('先连上云端','err'); return false; }
+  let legacy=null;
+  try{ legacy=await cloudGetRaw(); }
+  catch(e){ toast('连不上云端，暂不开启实时同步：'+e.message,'err'); return false; }   // 读不到旧数据就不迁移，避免把空库当成基准
+  if(legacy&&Array.isArray(legacy.products)&&legacy.products.length&&(DB.products||[]).length<legacy.products.length){
+    applyRemote(legacy);   // 本机比旧整库少，先用旧整库垫底
+  }
+  if(!(DB.products||[]).length){ toast('本机没有商品数据，暂不建分片（先点「从云端下载」）','err'); return false; }
+  const e=liveEntries(), pre=livePrefix(), now=new Date().toISOString(), rows=[];
+  Object.keys(e).forEach(k=>rows.push({room:pre+k,payload:e[k],updated_at:now}));
+  for(let i=0;i<rows.length;i+=200){
+    const h=sbHeaders(); h['Prefer']='resolution=merge-duplicates,return=minimal';
+    await sbFetch('blf_docs?on_conflict=room',{method:'POST',headers:h,body:JSON.stringify(rows.slice(i,i+200))});
+  }
+  const p={}; Object.keys(e).forEach(k=>{ p[k]=h32(JSON.stringify(e[k])); });
+  localStorage.setItem(LIVE_SNAP,JSON.stringify(p));
+  liveSaveDirty(new Set());
+  cloudSet({mode:'live',auto:true,lastPull:now,lastAt:Date.now()});
+  await startLiveSync();
+  toast('已开启实时同步：'+rows.length+' 条数据分片上传，以后各设备互不覆盖');
+  return true;
+}
 function cloudSchedulePush(){
   if(!cloudReady()||!cloudCfg().auto) return;
+  if(cloudCfg().mode==='live'){
+    clearTimeout(livePushTimer);
+    livePushTimer=setTimeout(()=>{ pushLive(); },800);   // 实时模式：0.8 秒就传改动的几条
+    return;
+  }
   clearTimeout(cpushTimer);
   cpushTimer=setTimeout(()=>{ cloudPush(false); },2500);   // 改完 2.5 秒就推
 }
@@ -703,6 +936,7 @@ async function cloudStamp(){
 }
 async function cloudPush(force){
   if(!cloudReady()){ toast('还没配置云端同步','err'); return false; }
+  if(cloudCfg().mode==='live'){ toast('实时同步模式不会整库覆盖，改动会自动按条上传','err'); return false; }
   if(!DB._t){ toast('本机还没有数据，请先点「从云端下载」','err'); return false; }
   if(!Array.isArray(DB.products)||!DB.products.length){
     toast('本机没有商品数据，已阻止上传（否则会把云端数据冲成空的）。请先点「从云端下载」','err'); return false;
@@ -710,6 +944,10 @@ async function cloudPush(force){
   if(cpushBusy){ pendingPush=true; return false; }
   cpushBusy=true;
   try{
+    if(window.__conflict&&!force){
+      toast('本机和云端对不上（云端更少，可能被旧设备覆盖过），已暂停自动上传。到「设置 → 云端同步」点「上传到云端」或「从云端下载」核对后再继续','err');
+      return false;
+    }
     const stamp=await cloudStamp();
     if(stamp&&window.__needPull){
       toast('本机数据刚初始化，云端已有数据。已阻止上传，请先「从云端下载」核对无误再改','err');
@@ -730,12 +968,15 @@ async function cloudPush(force){
       }
       if(remote&&Array.isArray(remote.products)&&remote.products.length){
         localStorage.setItem(KEY+'_prev',JSON.stringify(remote));   // 覆盖前把云端旧数据留在本机，可回退
+        await sbSaveBak(remote);                                     // 云端再留一份，本机丢了也能退
       }
+      window.__conflict=false;
     }
     DB._t=Date.now();
     localStorage.setItem(KEY,JSON.stringify(DB));
     await cloudPutRaw(DB);
     cloudSet({lastAt:Date.now()});
+    window.__conflict=false;
     return true;
   }catch(e){ toast('上传失败：'+e.message,'err'); return false; }
   finally{
@@ -754,6 +995,7 @@ function applyRemote(remote){
   clampStore();
   cloudSet({lastAt:Date.now()});
   window.__needPull=false;
+  window.__conflict=false;
 }
 async function cloudPull(force){
   if(!cloudReady()){ toast('还没配置云端同步','err'); return false; }
@@ -785,8 +1027,33 @@ async function cloudCreate(){
     renderCloudCard();
   }catch(e){ toast('创建失败：'+e.message,'err'); }
 }
+async function shardsExist(){
+  try{
+    const pre=livePrefix();
+    const r=await sbFetch('blf_docs?room=like.'+encodeURIComponent(pre+'*').replace(/%2A/g,'*')+'&select=room&limit=1');
+    const a=await r.json();
+    return !!(a&&a.length);
+  }catch(e){ return null; }   // 网络问题：未知
+}
 async function cloudAutoStart(){
   if(!cloudReady()||!cloudCfg().auto) return;
+  if(cloudCfg().mode!=='live'){
+    // 没开实时同步：云端已有分片就直接切过去；没有就把本机拆成分片传上去（只新增行，不动旧整库）
+    const has=await shardsExist();
+    if(has===null) return;                        // 网络不通，先保持旧模式
+    if(has){ cloudSet({mode:'live'}); }
+    else { await migrateToLive(); return; }
+  }
+  if(cloudCfg().mode==='live'){
+    // 分片可能是空的（迁移中断/第一次进门）：本机有数据就补建
+    const has=await shardsExist();
+    if(has===false&&(DB.products||[]).length){ await migrateToLive(); return; }
+    await pullLive(true);              // 先把云端各设备的数据合并进来（不覆盖本机尚未上传的改动）
+    markDirty();                       // 本机独有的条目（比如没上传过的单据）标成待传
+    await pushLive();                  // 再把本机改动按条传上去
+    startLiveSync();
+    return;
+  }
   try{
     const remote=await cloudGetRaw();
     if(!remote||!remote.products||!remote.products.length){
@@ -802,16 +1069,56 @@ async function cloudAutoStart(){
       if(CUR){ renderStoreSel(); render(); }
       return;
     }
+    const rs=remoteSummary(remote), ls=localSummary();
+    const remoteRicher=(rs.p>=ls.p&&rs.d>=ls.d);
     if((remote._t||0)>(DB._t||0)){
-      applyRemote(remote);
-      toast('已自动同步云端最新数据');
+      if(remoteRicher){
+        applyRemote(remote);
+        toast('已自动同步云端最新数据');
+      }else{
+        window.__conflict=true;   // 云端时间更新但东西更少：多半是旧设备推过，先保住本机
+        toast('云端比本机少了 '+(ls.d-rs.d)+' 张单据 / '+(ls.p-rs.p)+' 个商品，已暂停自动同步。到「设置 → 云端同步」核对后再上传','err');
+      }
     }else if((DB._t||0)>(remote._t||0)&&DB.products&&DB.products.length){
-      await cloudPush(true);
+      if(remoteRicher){
+        window.__conflict=true;
+        toast('本机比云端少，已暂停自动上传。请先到「设置 → 云端同步」点「从云端下载」','err');
+      }else{
+        await cloudPush(true);
+      }
     }
   }catch(e){ /* 启动时静默失败，不打扰 */ }
 }
 
 /* 设置页卡片 */
+async function renderCloudHealth(){
+  const el=document.getElementById('clHealth'); if(!el) return;
+  const lv=document.getElementById('clLive');
+  const ls=localSummary();
+  const c=cloudCfg();
+  if(c.mode==='live'){
+    el.innerHTML='<div style="display:flex;gap:14px;flex-wrap:wrap"><span>本机：<b>'+ls.p+'</b> 商品 / <b>'+ls.d+'</b> 张单据</span>'+
+      '<span>已同步分片：<b>'+Object.keys(livePrev()).length+'</b> 条</span></div>'+
+      '<div style="color:#1F7A4D;margin-top:4px">实时同步中：改动 0.8 秒上传，其它设备 5 秒内收到。</div>';
+    if(lv) lv.innerHTML='<b style="color:#1F7A4D">实时同步已开启</b> · 上次收到 '+((c.lastRecv||0))+' 行 · 待上传 '+liveDirty().size+' 条<br>'+
+      '<span style="color:#A99C8F">一条数据一行，只写自己改的那几条，永远不会整库覆盖</span>';
+    return;
+  }
+  let remote=null;
+  try{ remote=await cloudGetRaw(); }
+  catch(e){ el.innerHTML='<span style="color:#B02A1D">读不到云端：'+esc(e.message)+'</span>'; return; }
+  if(!remote){ el.innerHTML='云端还没有数据。点「上传到云端」把本机 '+ls.p+' 个商品传上去。'; return; }
+  const rs=remoteSummary(remote);
+  const richer=ls.p>rs.p||ls.d>rs.d, poorer=rs.p>ls.p||rs.d>ls.d;
+  el.innerHTML='<div style="display:flex;gap:14px;flex-wrap:wrap">'+
+    '<span>本机：<b>'+ls.p+'</b> 商品 / <b>'+ls.d+'</b> 张单据</span>'+
+    '<span>云端：<b>'+rs.p+'</b> 商品 / <b>'+rs.d+'</b> 张单据</span></div>'+
+    '<div style="font-size:11.5px;color:#A99C8F">云端更新：'+(rs.t?new Date(rs.t).toLocaleString('zh-CN'):'—')+'</div>'+
+    (richer?'<div style="color:#B02A1D;margin-top:4px">云端比本机少，可能是别的设备的旧数据把它覆盖了。先别点「从云端下载」，点「上传到云端」把本机这份顶上去。</div>'
+      :poorer?'<div style="color:#8C6A3F;margin-top:4px">云端比本机多，本机缺数据，点「从云端下载」补齐。</div>'
+      :'<div style="color:#1F7A4D;margin-top:4px">本机与云端一致。</div>');
+  if(lv) lv.innerHTML='<b style="color:#8C6A3F">现在是旧的整库同步模式，会整库覆盖</b>。点下面「开启实时同步」改成按条上传，各设备互不覆盖。';
+}
 function renderCloudCard(){
   const box=document.getElementById('cloudBody'); if(!box) return;
   const c=cloudCfg();
@@ -863,21 +1170,26 @@ function renderCloudCard(){
       <div style="font-size:11.5px;color:#A99C8F;margin:4px 0 10px">
         上次同步：${c.lastAt?new Date(c.lastAt).toLocaleString('zh-CN'):'—'}
       </div>
+      <div id="clHealth" style="font-size:12px;line-height:1.9;background:#FDF9F4;border:1px solid #F1EAE0;border-radius:10px;padding:8px 10px;margin-bottom:8px">正在核对云端…</div>
+      <div id="clLive" style="font-size:11.5px;color:#7A6A5C;line-height:1.9;margin-bottom:10px"></div>
       <div class="toolbar" style="flex-wrap:wrap;gap:8px">
-        <button class="btn" id="ghUp">上传到云端</button>
-        <button class="btn ghost" id="ghDown">从云端下载</button>
-        <button class="btn ghost sm" id="ghForce">强制下载（用云端覆盖本机）</button>
+        <button class="btn" id="ghUp">立即同步本机改动</button>
+        <button class="btn ghost" id="ghDown">立即接收云端</button>
+        <button class="btn ghost sm" id="ghForce">强制下载（${c.mode==='live'?'以云端为准重建本机':'用云端覆盖本机'}）</button>
         ${bakBtn}
       </div>
       <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        <button class="btn ghost sm" id="ghSnap">恢复云端历史快照</button>
+        ${c.mode==='live'?'':'<button class="btn ghost sm" id="ghLive">开启实时同步</button>'}
         <button class="btn ghost sm" id="ghAuto">${c.auto?'关闭自动同步':'开启自动同步'}</button>
         <button class="btn ghost sm" id="ghOff">断开</button>
       </div>
       <div style="font-size:11.5px;color:#A99C8F;margin-top:8px">
-        数据存在云端 + 本机各一份，<b>换版本 / 清缓存 / 换手机都不会丢</b>：打开时如果本机是空的，会自动把云端那份拉下来。<br>
-        上传会覆盖云端，所以系统会自动拦截：本机是空的、或本机商品比云端少一大截时，拒绝上传，并先把云端旧数据在本机留一份快照（可用「恢复覆盖前的备份」退回）。
+        <b>实时同步（分片）</b>：一条数据存云端一行，每台设备只写自己改的那几条，<b>永远不整库覆盖</b>；改动 0.8 秒上传，5 秒内其它设备自动收到。<br>
+        旧的「整库上传」已停用；覆盖云端前仍会留 3 份历史快照，点「恢复云端历史快照」可退回。
       </div>`;
     bindCloudButtons(box,false);
+    setTimeout(()=>renderCloudHealth(),80);
     return;
   }
 
@@ -944,8 +1256,33 @@ function bindCloudButtons(box,isGist){
   if(cb2) cb2.onclick=()=>{ cloudSet({backend:'gist'}); renderCloudCard(); };
   const up=box.querySelector('#ghUp'), down=box.querySelector('#ghDown'), force=box.querySelector('#ghForce'),
         auto=box.querySelector('#ghAuto'), copy=box.querySelector('#ghCopy'), off=box.querySelector('#ghOff'),
-        bak=box.querySelector('#ghBak');
+        bak=box.querySelector('#ghBak'), snap=box.querySelector('#ghSnap'), liveBtn=box.querySelector('#ghLive');
+  if(liveBtn) liveBtn.onclick=async()=>{
+    if(cloudCfg().mode==='live'){ toast('实时同步已开启，每 5 秒自动接收'); }
+    else{
+      if(!(await askConfirm('开启实时同步？','会把本机数据按条目分片上传到云端（一段一段写，不覆盖别设备的数据），之后各设备 5 秒内自动互相同步。\n\n旧的整库数据会原样保留，不会删除。',{ok:'开启实时同步'}))) return;
+      toast('正在建分片…');
+      try{ await migrateToLive(); }catch(e){ toast('开启失败：'+e.message,'err'); }
+      renderCloudCard();
+    }
+  };
+  if(snap) snap.onclick=async()=>{
+    toast('正在读云端快照…');
+    let list=[];
+    try{ list=await cloudSnaps(); }catch(e){ toast('读快照失败：'+e.message,'err'); return; }
+    if(!list.length){ toast('还没有历史快照（覆盖过一次云端之后才会生成）','err'); return; }
+    const best=list[0], rs=remoteSummary(best);
+    if(!(await askConfirm('恢复云端历史快照？','快照时间：'+(best._t?new Date(best._t).toLocaleString('zh-CN'):'未知')+
+      '\n商品 '+rs.p+' 个 / 单据 '+rs.d+' 张\n\n会用这份快照替换本机现在的数据，现在的内容先在本机留一份备份。',{ok:'恢复快照',danger:true}))) return;
+    applyRemote(best); window.__conflict=false; renderStoreSel(); render(); toast('已恢复云端快照'); renderCloudCard();
+  };
   if(up) up.onclick=async()=>{
+    if(cloudCfg().mode==='live'){
+      toast('正在同步…');
+      const n=await pushLive();
+      toast(n>0?('已上传 '+n+' 条改动'):'没有待上传的改动');
+      renderCloudCard(); return;
+    }
     if(!(await askConfirm('上传到云端？','会用本机数据覆盖云端。云端原有数据会先留一份本机快照，可在「恢复覆盖前的备份」里退回。'+
       '\n\n如果云端数据比本机多（比如另一边刚录入过），系统会拒绝上传。',{ok:'上传',danger:true}))) return;
     toast('正在上传…'); const ok=await cloudPush(true);
@@ -959,8 +1296,24 @@ function bindCloudButtons(box,isGist){
     if(!(await askConfirm('恢复覆盖前的备份？','会用这份备份（'+prev.products.length+' 个商品）替换本机现在的内容，现在的内容会被这份备份顶掉。',{ok:'恢复备份',danger:true}))) return;
     applyRemote(prev); renderStoreSel(); render(); toast('已恢复备份');
   };
-  if(down) down.onclick=async()=>{ await cloudPull(false); };
+  if(down) down.onclick=async()=>{
+    if(cloudCfg().mode==='live'){
+      toast('正在接收…');
+      const n=await pullLive(false);
+      toast(n>0?('已接收 '+n+' 条'):'云端没有新数据');
+      renderCloudCard(); return;
+    }
+    await cloudPull(false);
+  };
   if(force) force.onclick=async()=>{
+    if(cloudCfg().mode==='live'){
+      if(!(await askConfirm('用云端数据覆盖本机？','会丢掉本机还没上传的 '+(liveDirty().size)+' 条改动，然后按云端分片重建本机。',{ok:'覆盖本机',danger:true}))) return;
+      liveSaveDirty(new Set()); try{ localStorage.removeItem(LIVE_SNAP); }catch(e){}
+      cloudSet({lastPull:null});
+      toast('正在重建…');
+      await pullLive(false);
+      renderCloudCard(); return;
+    }
     if(!(await askConfirm('用云端数据覆盖本机？','本机当前数据会先留一份快照，然后整体换成云端数据。',{ok:'覆盖本机',danger:true}))) return;
     await cloudPull(true);
   };
