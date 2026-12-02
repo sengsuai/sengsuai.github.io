@@ -117,17 +117,41 @@ main{flex:1;padding:14px;padding-bottom:86px;max-width:1180px;margin:0 auto;widt
 select.inp,input.inp{height:38px;border:1px solid var(--line);border-radius:10px;padding:0 10px;background:#fff;outline:none;min-width:0}
 select.inp:focus,input.inp:focus{border-color:var(--gold)}
 table{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden}
-th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #F1EAE0;font-size:13px;white-space:nowrap}
-th{background:#FCF8F1;color:var(--ink2);font-weight:600;font-size:12px}
+th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #F1EAE0;font-size:13px;white-space:nowrap;vertical-align:middle}
+th{background:#FCF8F1;color:var(--ink2);font-weight:600;font-size:12px;line-height:1.5}
 td.num{font-variant-numeric:tabular-nums;text-align:right}
 th.num{text-align:right}                         /* 数字列表头与数字对齐 */
+th.doc{text-align:left}                          /* 商品明细列：表头与内容同左对齐 */
+/* 平板/窄桌面（有侧栏但放不下宽表）：整体收紧，表格可横向滚动，不挤压变形 */
+@media (min-width:761px) and (max-width:1120px){
+  aside{width:186px}
+  main{padding:14px 16px 26px}
+  th,td{padding:7px 8px;font-size:12.5px}
+  th{font-size:11.5px}
+  .btn.sm{height:30px;padding:0 9px;font-size:12px}
+  .page-head h2{font-size:17px}
+}
+/* 平板窄屏（无侧栏或刚出现侧栏）：再压一档，保证商品管理/库存这类宽表不用左右滑 */
+@media (min-width:761px) and (max-width:900px){
+  th,td{padding:6px 6px;font-size:12px}
+  th{font-size:11px}
+  .btn.sm{height:27px;padding:0 8px;font-size:11.5px}
+  td.title div{font-size:10.5px}
+  .doc-items .di-brief{font-size:11px}
+  .page-head h2{font-size:17px}
+  .page-head .btn{padding:0 10px}
+}
 .qty-cell{display:inline-flex;align-items:center;gap:5px;justify-content:flex-end}
 .qty-cell .inp{width:80px;text-align:right;height:32px}
 .qty-cell span{font-size:11.5px;color:var(--ink2);white-space:nowrap}
 td .inp[type=date]{height:32px}
 th:first-child,td:first-child{border-left:0}
 tr:last-child td{border-bottom:0}
-.tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:#fff}
+.tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:#fff;
+  scrollbar-width:thin;scrollbar-color:#D9CBB8 transparent;-webkit-overflow-scrolling:touch}
+.tbl-wrap::-webkit-scrollbar{height:8px}
+.tbl-wrap::-webkit-scrollbar-thumb{background:#DCCFBE;border-radius:4px}
+.tbl-wrap::-webkit-scrollbar-track{background:transparent}
 .tag{display:inline-block;padding:1px 8px;border-radius:20px;font-size:11.5px;line-height:1.8}
 .tag.ok{background:#E7F4EC;color:var(--ok)}
 .tag.warn{background:#FBEDDD;color:var(--warn)}
@@ -179,7 +203,7 @@ tr:last-child td{border-bottom:0}
   .mtable td.ck input{width:18px;height:18px}
   .mtable td.title{display:block;text-align:left;border-bottom:1px dashed #F1EAE0;padding-bottom:6px;margin-bottom:4px}
   .mtable td.title:before{display:none}
-  .mtable td:last-child{justify-content:flex-end}
+  .mtable td:last-child{justify-content:flex-end;padding-bottom:0}
   .mtable td .btn{padding:4px 8px}
   .mtable td .qty-cell{justify-content:flex-end}
   th,td{padding:8px}
@@ -517,7 +541,20 @@ function load(){
   try{
     const raw=localStorage.getItem(KEY);
     DB=raw?JSON.parse(raw):seed();
-    if(!raw){ DB._t=0; localStorage.setItem(KEY,JSON.stringify(DB)); }   // 新设备标记为空，云端有数据时会被拉下来
+    if(!raw){
+      // 本机数据丢了（换设备/清缓存/版本更新）：先试着从上次拉取的备份恢复，别直接给空种子
+      const prev=localStorage.getItem(KEY+'_prev');
+      let restored=null;
+      try{ restored=prev?JSON.parse(prev):null; }catch(e){ restored=null; }
+      if(restored&&Array.isArray(restored.products)&&restored.products.length){
+        DB=restored; DB._t=DB._t||0;
+        localStorage.setItem(KEY,JSON.stringify(DB));
+        window.__needPull=true;   // 本机是恢复来的，先跟云端核对一遍再允许上传
+      }else{
+        DB._t=0; localStorage.setItem(KEY,JSON.stringify(DB));   // 新设备标记为空，云端有数据时会被拉下来
+        window.__needPull=true;
+      }
+    }
     if(!Array.isArray(DB.batches)) DB.batches=[];
     if(!Array.isArray(DB.purchases)) DB.purchases=[];
     if(!Array.isArray(DB.notices)) DB.notices=[];
@@ -667,13 +704,33 @@ async function cloudStamp(){
 async function cloudPush(force){
   if(!cloudReady()){ toast('还没配置云端同步','err'); return false; }
   if(!DB._t){ toast('本机还没有数据，请先点「从云端下载」','err'); return false; }
+  if(!Array.isArray(DB.products)||!DB.products.length){
+    toast('本机没有商品数据，已阻止上传（否则会把云端数据冲成空的）。请先点「从云端下载」','err'); return false;
+  }
   if(cpushBusy){ pendingPush=true; return false; }
   cpushBusy=true;
   try{
     const stamp=await cloudStamp();
-    if(!force&&stamp&&stamp>(DB._t||0)){
-      toast('云端有更新的数据，已暂停上传。请点「从云端下载」','err');
+    if(stamp&&window.__needPull){
+      toast('本机数据刚初始化，云端已有数据。已阻止上传，请先「从云端下载」核对无误再改','err');
       return false;
+    }
+    if(stamp&&stamp>(DB._t||0)+5000){
+      toast('云端数据比本机新（另一台设备刚改过），已阻止上传，避免覆盖。要同步就点「从云端下载」','err');
+      return false;
+    }
+    if(force){
+      // 手动上传前先看一眼云端：云端商品比本机多很多时直接拦下，并留一份云端快照
+      const remote=await cloudGetRaw().catch(()=>null);
+      const rn=remote&&Array.isArray(remote.products)?remote.products.length:0;
+      const ln=DB.products.length;
+      if(rn>=20&&ln<rn*0.4){
+        toast('云端有 '+rn+' 个商品，本机只有 '+ln+' 个，差异太大已阻止覆盖。要拿到云端数据请点「从云端下载」','err');
+        return false;
+      }
+      if(remote&&Array.isArray(remote.products)&&remote.products.length){
+        localStorage.setItem(KEY+'_prev',JSON.stringify(remote));   // 覆盖前把云端旧数据留在本机，可回退
+      }
     }
     DB._t=Date.now();
     localStorage.setItem(KEY,JSON.stringify(DB));
@@ -696,6 +753,7 @@ function applyRemote(remote){
   currentStoreId=(DB.stores.find(x=>x.id===cs)||DB.stores[0]||{}).id;
   clampStore();
   cloudSet({lastAt:Date.now()});
+  window.__needPull=false;
 }
 async function cloudPull(force){
   if(!cloudReady()){ toast('还没配置云端同步','err'); return false; }
@@ -731,9 +789,17 @@ async function cloudAutoStart(){
   if(!cloudReady()||!cloudCfg().auto) return;
   try{
     const remote=await cloudGetRaw();
-    if(!remote||!remote.products){
+    if(!remote||!remote.products||!remote.products.length){
       // 云端还是空的：把本机现有数据先传上去（这台就是“主设备”）
       if(DB&&DB._t&&DB.products&&DB.products.length){ await cloudPush(true); }
+      return;
+    }
+    const rn=remote.products.length, ln=(DB.products||[]).length;
+    if(window.__needPull||(ln===0&&rn>0)){
+      // 本机是新设备 / 刚恢复备份：云端才是准的，先拉下来
+      applyRemote(remote);
+      toast('本机数据为空或刚恢复，已自动拉取云端 '+rn+' 个商品');
+      if(CUR){ renderStoreSel(); render(); }
       return;
     }
     if((remote._t||0)>(DB._t||0)){
@@ -750,6 +816,9 @@ function renderCloudCard(){
   const box=document.getElementById('cloudBody'); if(!box) return;
   const c=cloudCfg();
   const mode=c.backend==='gist'?'gist':'supabase';
+  let hasPrev=false;
+  try{ const pr=JSON.parse(localStorage.getItem(KEY+'_prev')||'null'); hasPrev=!!(pr&&Array.isArray(pr.products)&&pr.products.length); }catch(e){}
+  const bakBtn=hasPrev?'<button class="btn ghost sm" id="ghBak">恢复覆盖前的备份</button>':'';
   const tabs=`<div class="toolbar" style="gap:8px;margin-bottom:10px">
       <button class="btn ${mode==='supabase'?'':'ghost'} sm" id="cbSb">Supabase 数据库</button>
       <button class="btn ${mode==='gist'?'':'ghost'} sm" id="cbGh">GitHub Gist</button>
@@ -798,13 +867,15 @@ function renderCloudCard(){
         <button class="btn" id="ghUp">上传到云端</button>
         <button class="btn ghost" id="ghDown">从云端下载</button>
         <button class="btn ghost sm" id="ghForce">强制下载（用云端覆盖本机）</button>
+        ${bakBtn}
       </div>
       <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-top:8px">
         <button class="btn ghost sm" id="ghAuto">${c.auto?'关闭自动同步':'开启自动同步'}</button>
         <button class="btn ghost sm" id="ghOff">断开</button>
       </div>
       <div style="font-size:11.5px;color:#A99C8F;margin-top:8px">
-        手机：同一网址 → 设置 → Supabase 那一栏填同样的 URL / Key / 房间码 → 保存并连接 → 从云端下载。改动后约 8 秒自动上传。
+        数据存在云端 + 本机各一份，<b>换版本 / 清缓存 / 换手机都不会丢</b>：打开时如果本机是空的，会自动把云端那份拉下来。<br>
+        上传会覆盖云端，所以系统会自动拦截：本机是空的、或本机商品比云端少一大截时，拒绝上传，并先把云端旧数据在本机留一份快照（可用「恢复覆盖前的备份」退回）。
       </div>`;
     bindCloudButtons(box,false);
     return;
@@ -858,6 +929,7 @@ function renderCloudCard(){
       <button class="btn" id="ghUp">上传到云端</button>
       <button class="btn ghost" id="ghDown">从云端下载</button>
       <button class="btn ghost sm" id="ghForce">强制下载（用云端覆盖本机）</button>
+      ${bakBtn}
     </div>
     <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-top:8px">
       <button class="btn ghost sm" id="ghAuto">${c.auto?'关闭自动同步':'开启自动同步'}</button>
@@ -871,8 +943,22 @@ function bindCloudButtons(box,isGist){
   if(cb1) cb1.onclick=()=>{ cloudSet({backend:'supabase'}); renderCloudCard(); };
   if(cb2) cb2.onclick=()=>{ cloudSet({backend:'gist'}); renderCloudCard(); };
   const up=box.querySelector('#ghUp'), down=box.querySelector('#ghDown'), force=box.querySelector('#ghForce'),
-        auto=box.querySelector('#ghAuto'), copy=box.querySelector('#ghCopy'), off=box.querySelector('#ghOff');
-  if(up) up.onclick=async()=>{ toast('正在上传…'); const ok=await cloudPush(true); if(ok) toast('已上传到云端'); renderCloudCard(); };
+        auto=box.querySelector('#ghAuto'), copy=box.querySelector('#ghCopy'), off=box.querySelector('#ghOff'),
+        bak=box.querySelector('#ghBak');
+  if(up) up.onclick=async()=>{
+    if(!(await askConfirm('上传到云端？','会用本机数据覆盖云端。云端原有数据会先留一份本机快照，可在「恢复覆盖前的备份」里退回。'+
+      '\n\n如果云端数据比本机多（比如另一边刚录入过），系统会拒绝上传。',{ok:'上传',danger:true}))) return;
+    toast('正在上传…'); const ok=await cloudPush(true);
+    if(ok) toast('已上传到云端');
+    renderCloudCard();
+  };
+  if(bak) bak.onclick=async()=>{
+    let prev=null;
+    try{ prev=JSON.parse(localStorage.getItem(KEY+'_prev')||'null'); }catch(e){}
+    if(!prev||!Array.isArray(prev.products)||!prev.products.length){ toast('没有可恢复的备份','err'); return; }
+    if(!(await askConfirm('恢复覆盖前的备份？','会用这份备份（'+prev.products.length+' 个商品）替换本机现在的内容，现在的内容会被这份备份顶掉。',{ok:'恢复备份',danger:true}))) return;
+    applyRemote(prev); renderStoreSel(); render(); toast('已恢复备份');
+  };
   if(down) down.onclick=async()=>{ await cloudPull(false); };
   if(force) force.onclick=async()=>{
     if(!(await askConfirm('用云端数据覆盖本机？','本机当前数据会先留一份快照，然后整体换成云端数据。',{ok:'覆盖本机',danger:true}))) return;
@@ -1799,7 +1885,7 @@ function viewInbound(el){
     }).slice(0,40);
     const wrap=document.getElementById('iWrap'); if(!wrap) return;
     wrap.innerHTML=`<table>
-      <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>供应商</th><th class="num">品类/数量（各单位）</th><th class="num">金额</th><th>经手人</th><th>状态</th><th></th></tr></thead>
+      <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>供应商</th><th class="doc">品类/数量（各单位）</th><th class="num">金额</th><th>经手人</th><th>状态</th><th></th></tr></thead>
       <tbody>${list.length?list.map(d=>{
         return `<tr>
           <td style="font-family:ui-monospace,monospace">${esc(d.no)}</td>
@@ -1843,7 +1929,7 @@ function viewOutbound(el){
       <button class="btn sm" id="oNew">+ 新建出库单</button>
       <input type="file" id="oFile" accept=".xlsx,.xls,.csv" style="display:none"></div>
     <div class="tbl-wrap"><table>
-      <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>领用部门</th><th class="num">品类/数量（各单位）</th><th>出库人</th><th>状态</th><th></th></tr></thead>
+      <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>领用部门</th><th class="doc">品类/数量（各单位）</th><th>出库人</th><th>状态</th><th></th></tr></thead>
       <tbody>${docs.length?docs.map(d=>`<tr>
           <td style="font-family:ui-monospace,monospace">${esc(d.no)}</td>
           <td>${esc(wh(d.whId)?.name||'-')}</td><td>${fmtDate(d.date)}</td><td>${esc(d.dept||'-')}</td>
