@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -215,6 +215,16 @@ tr:last-child td{border-bottom:0}
 .ask-tip{font-size:12px;color:#B02A1D;margin-top:8px;line-height:1.7}
 /* 单号里的商品明细（多了折叠） */
 .doc-items{text-align:left;min-width:0}
+.bk-fin-row{display:flex;align-items:center;gap:7px}
+.bk-fin-row .inp{height:34px;flex:1;min-width:0;padding:0 8px}
+.bk-fin-name{width:52px;font-size:12.5px;color:#3A2E25}
+.bk-fin-u{width:16px;font-size:11px;color:#A99C8F}
+@media (min-width:761px){.bk-tbl{table-layout:fixed;width:100%}
+.bk-tbl th:nth-child(1){width:152px}.bk-tbl th:nth-child(2){width:126px}
+.bk-tbl th:nth-child(4){width:100px}.bk-tbl th:nth-child(5){width:88px}
+.bk-tbl th:nth-child(6){width:58px}.bk-tbl th:nth-child(7){width:58px}
+.bk-tbl .tag{white-space:nowrap}}
+.bk-tbl td.doc-cell{width:auto}
 .doc-items .di-brief{font-size:11.5px;color:#5A4B3F;white-space:normal;line-height:1.7}
 .doc-items .di-sub{font-size:11px;color:#A99C8F;line-height:1.6}
 td.doc-cell{text-align:left}
@@ -448,7 +458,7 @@ function toast(msg,type='ok'){
 /* ---------- 数据模型 ---------- */
 const PERMS=[
   ['dashboard','工作台','◧'],['products','商品管理','▦'],['stores','门店管理','⌂'],
-  ['warehouses','仓库管理','▤'],['inbound','入库','↓'],['outbound','出库','↑'],['purchase','采购','¥'],
+  ['warehouses','仓库管理','▤'],['inbound','入库','↓'],['outbound','出库','↑'],['breakdown','整只拆解','✂'],['purchase','采购','¥'],
   ['stock','库存查询','☰'],['stocktake','盘点','◎'],['alerts','库存预警','⚑'],
   ['transfer','门店调拨','⇄'],['barcode','条码工具','▥'],['users','权限管理','⚙'],
   ['logs','操作日志','✎'],['settings','系统设置','⛭']
@@ -521,7 +531,7 @@ function seed(){
       prod:'',exp:ymd(dt),no:stockIn[0].no,date:nowStr()});
   });
   return {
-    stores,warehouses,products,stock,stockIn,stockOut,stocktakes:[],transfers:[],logs:[],batches,
+    stores,warehouses,products,stock,stockIn,stockOut,stocktakes:[],transfers:[],breaks:[],bkStock:[],logs:[],batches,
     roles:[
       {id:'role_admin',name:'管理员',perms:ALL_PERMS.slice(),stores:'all'},
       {id:'role_manager',name:'店长',perms:['dashboard','products','inbound','outbound','stock','stocktake','alerts','transfer','barcode','logs'],stores:'all'},
@@ -533,7 +543,7 @@ function seed(){
       {id:uid('us'),name:'张库管',account:'zhangku',pass:'123456',roleId:'role_keeper',active:true,createdAt:nowStr()},
       {id:uid('us'),name:'李店长',account:'lidi',pass:'123456',roleId:'role_manager',active:true,createdAt:nowStr()}
     ],
-    seq:{in:1,out:1,st:1,tr:1}
+    seq:{in:1,out:1,st:1,tr:1,bk:1}
   };
 }
 
@@ -558,11 +568,16 @@ function load(){
     if(!Array.isArray(DB.batches)) DB.batches=[];
     if(!Array.isArray(DB.purchases)) DB.purchases=[];
     if(!Array.isArray(DB.notices)) DB.notices=[];
+    if(!Array.isArray(DB.breaks)) DB.breaks=[];
+    if(!Array.isArray(DB.bkStock)) DB.bkStock=[];
+    ensureBkFin();
     // 老账号迁移：新增的「采购」权限补发给管理员和店长，其他角色不动
     (DB.roles||[]).forEach(r=>{
       if(!Array.isArray(r.perms)) r.perms=[];
       if(r.id==='role_admin') r.perms=ALL_PERMS.slice();
       else if(r.id==='role_manager'&&r.perms.indexOf('purchase')<0) r.perms.push('purchase');
+      // 有出库权限的，自动补「整只拆解」权限
+      if(r.perms.indexOf('outbound')>=0&&r.perms.indexOf('breakdown')<0) r.perms.push('breakdown');
     });
   }catch(e){ DB=seed(); }
   const s=JSON.parse(localStorage.getItem(SESSION)||'null');
@@ -694,7 +709,7 @@ async function cloudPutRaw(obj){
   });
 }
 /* 单据总数（入库/出库/采购/调拨/盘点），用来判断“谁的数据更全” */
-const DOC_KEYS=['stockIn','stockOut','purchases','transfers','stocktakes'];
+const DOC_KEYS=['stockIn','stockOut','purchases','transfers','stocktakes','breaks'];
 function cloudDocCount(d){
   if(!d) return 0;
   return DOC_KEYS.reduce((a,k)=>a+(Array.isArray(d[k])?d[k].length:0),0);
@@ -743,7 +758,7 @@ let cpushTimer=null,cpushBusy=false,pendingPush=false;
    永远不整库覆盖；每 5 秒接收一次增量，上传 0.8 秒防抖。
    ========================================================================= */
 const LIVE_SNAP='blf_shards_v1', LIVE_DIRTY='blf_dirty_v1';
-const ARR_SETS=['products','stores','warehouses','users','roles','notices','batches','stockIn','stockOut','purchases','transfers','stocktakes','logs'];
+const ARR_SETS=['products','stores','warehouses','users','roles','notices','batches','stockIn','stockOut','purchases','transfers','stocktakes','logs','breaks','bkStock'];
 let livePushTimer=null,livePushBusy=false,livePullBusy=false,liveTimer=null,liveRecv=0;
 function liveOn(){
   const c=cloudCfg();
@@ -1365,7 +1380,39 @@ function setQty(whId,pid,delta,opt){
     if(opt&&opt.toWh) moved.forEach(m=>addBatch(opt.toWh,pid,m.qty,m));   // 调拨：批次跟着走
   }
 }
-/* ---------- 批次 / 保质期 ---------- */
+/* ---------- 通用搜索：模糊匹配（顺序包含即可命中，支持空格多词） ---------- */
+function kwNorm(s){
+  return String(s==null?'':s).toLowerCase()
+    .replace(/[\u3000\s]/g,'')
+    .replace(/[（）()【】\[\]·\-_/]/g,'');
+}
+function kwFz(hay,kw){
+  const h=kwNorm(hay), k=kwNorm(kw);
+  if(!k) return true;
+  if(h.indexOf(k)>=0) return true;
+  // 模糊：关键词的字按顺序都出现就算命中（如“肥卷”命中“雪花肥牛卷”）
+  let i=0;
+  for(let j=0;j<h.length&&i<k.length;j++){ if(h[j]===k[i]) i++; }
+  return i>=k.length;
+}
+function kwHit(fields,kw){
+  const toks=String(kw||'').trim().split(/[\s,，;；]+/).filter(Boolean);
+  if(!toks.length) return true;
+  return toks.every(t=>fields.some(f=>kwFz(f,t)));
+}
+function prodBars(p){ return ((p&&p.barcodes)||[]).join(' '); }
+function prodHit(p,kw){
+  if(!kw||!String(kw).trim()) return true;
+  if(!p) return false;
+  return kwHit([p.name,p.code,prodBars(p),p.cat,p.unit],kw);
+}
+/* 输入框绑定：中文输入法组字中也照样搜，不重建输入框所以不会丢焦点 */
+function bindKwSearch(input,run){
+  if(!input) return;
+  const fire=()=>{ run(input.value); };
+  input.oninput=fire;
+  input.addEventListener('compositionend',fire);
+}
 function batchesOf(whId,pid){
   return (DB.batches||[]).filter(b=>b.whId===whId&&b.pid===pid&&b.qty>0);
 }
@@ -1437,7 +1484,9 @@ function log(action,detail){
   DB.logs.unshift({id:uid('lg'),time:nowStr(),user:CUR?CUR.name:'系统',account:CUR?CUR.account:'-',store:store(currentStoreId)?.name||'',action,detail});
   if(DB.logs.length>2000) DB.logs.length=2000;
 }
-function can(p){ if(!CUR) return false; const r=roleOf(CUR); return r&&r.perms.includes(p); }
+function can(p){ if(!CUR) return false; const r=roleOf(CUR); if(!r) return false;
+  if(p==='breakdown'&&r.perms.indexOf('outbound')>=0) return true;   // 有出库权限就能用拆解
+  return r.perms.includes(p); }
 function roleOf(u){ return DB.roles.find(r=>r.id===u.roleId); }
 /* 管理员：可删除出入库单 / 商品 */
 function isAdminUser(){ return !!CUR&&CUR.roleId==='role_admin'; }
@@ -1612,7 +1661,7 @@ function clampStore(){
 }
 function nextNo(kind){
   const s=DB.seq||(DB.seq={in:1,out:1,st:1,tr:1});
-  const pre={in:'RK',out:'CK',st:'PD',tr:'DB'}[kind];
+  const pre={in:'RK',out:'CK',st:'PD',tr:'DB',bk:'CL'}[kind];
   const d=new Date();
   const no=pre+d.getFullYear()+String(d.getMonth()+1).padStart(2,'0')+String(s[kind]++).padStart(4,'0');
   return no;
@@ -1716,11 +1765,24 @@ function render(){
     v.innerHTML='<div class="empty">当前账号没有可用门店（都停用了，或没分配给你）。请联系管理员。</div>';
     return;
   }
+  /* 重画页面时保住正在输入的框和滚动位置：手机上打字不会掉键盘、不会闪退 */
+  const ae=document.activeElement;
+  const fid=(ae&&ae.id&&v.contains(ae))?ae.id:null;
+  let ss=null;
+  try{ if(fid&&typeof ae.selectionStart==='number') ss=ae.selectionStart; }catch(e){}
+  const sy=window.scrollY||0;
   const fn={dashboard:viewDashboard,products:viewProducts,stores:viewStores,warehouses:viewWarehouses,
     inbound:viewInbound,outbound:viewOutbound,purchase:viewPurchase,stock:viewStock,stocktake:viewStocktake,alerts:viewAlerts,
-    transfer:viewTransfer,barcode:viewBarcode,users:viewUsers,logs:viewLogs,settings:viewSettings}[currentView]||viewDashboard;
-  v.innerHTML=''; fn(v);
+    transfer:viewTransfer,breakdown:viewBreakdown,barcode:viewBarcode,users:viewUsers,logs:viewLogs,settings:viewSettings}[currentView]||viewDashboard;
+  v.innerHTML='';
+  try{ fn(v); }
+  catch(err){ console.error(err); v.innerHTML='<div class="empty">此页出错：'+esc(err.message)+'<br><button class="btn ghost sm" onclick="render()">重试</button></div>'; }
   decorateTables(v);
+  if(fid){
+    const n=document.getElementById(fid);
+    if(n&&n.focus){ try{ n.focus({preventScroll:true}); if(ss!=null&&n.setSelectionRange) n.setSelectionRange(ss,ss); }catch(e){} }
+  }
+  if(sy) window.scrollTo(0,sy);
 }
 
 /* ---------- 工作台 ---------- */
@@ -1734,7 +1796,7 @@ function viewDashboard(el){
   const t=today();
   const todayIn=DB.stockIn.filter(d=>!d.void&&d.storeId===currentStoreId&&d.date.startsWith(t)).length;
   const todayOut=DB.stockOut.filter(d=>!d.void&&d.storeId===currentStoreId&&d.date.startsWith(t)).length;
-  const alertList=DB.products.map(p=>({p,total:qtyInStore(currentStoreId,p.id),gap:p.safe-qtyInStore(currentStoreId,p.id)}))
+  const alertList=DB.products.filter(p=>p.cat!==BK_FIN_CAT).map(p=>({p,total:qtyInStore(currentStoreId,p.id),gap:p.safe-qtyInStore(currentStoreId,p.id)}))
     .filter(x=>x.total<x.p.safe).sort((a,b)=>b.gap-a.gap);
 
   // 7天趋势
@@ -1820,11 +1882,6 @@ function viewDashboard(el){
 let prodFilter={kw:'',cat:''};
 function viewProducts(el){
   const cats=[...new Set(DB.products.map(p=>p.cat||'其他'))].sort();
-  const list=DB.products.filter(p=>{
-    const kw=prodFilter.kw.trim();
-    const hit=!kw||p.name.includes(kw)||(p.code||'').includes(kw)||(p.barcodes||[]).some(b=>b.includes(kw));
-    return hit&&(!prodFilter.cat||p.cat===prodFilter.cat);
-  });
   el.innerHTML=`
     <div class="page-head"><h2>商品管理</h2><span class="sp"></span>
       <button class="btn ghost sm" id="pTmpl">下载模板</button>
@@ -1833,43 +1890,78 @@ function viewProducts(el){
       <button class="btn sm" id="pNew">+ 新增商品</button>
       <input type="file" id="pFile" accept=".xlsx,.xls,.csv" style="display:none"></div>
     <div class="toolbar">
-      <input class="input" id="pKw" placeholder="搜索名称 / 条码 / 编码" value="${esc(prodFilter.kw)}">
+      <input class="input" id="pKw" type="search" enterkeyhint="search" placeholder="搜索名称 / 条码 / 编码，可只输几个字" value="${esc(prodFilter.kw)}" autocomplete="off">
       <button class="btn ghost sm" id="pScan">📷 扫码</button>
       <select class="inp" id="pCat"><option value="">全部分类</option>
         ${cats.map(c=>`<option ${prodFilter.cat===c?'selected':''}>${esc(c)}</option>`).join('')}</select>
       ${canDeleteProduct()?`<span style="flex:1"></span><span style="font-size:12.5px;color:#7A6A5C" id="pSelCnt">已选 0 项</span>
         <button class="btn danger sm" id="pBatchDel">批量删除</button>`:''}
     </div>
-    <div class="tbl-wrap"><table>
+    ${(()=>{ const dg=dupBarcodeGroups(); if(!dg.length) return '';
+      const shown=dg.slice(0,3).map(g=>`<b style="font-family:ui-monospace,monospace">${esc(g.code)}</b>（${g.list.map(p=>esc(p.name)).join('、')}）`).join('；');
+      return `<div style="font-size:12px;line-height:1.9;background:#FDF3F1;border:1px solid #F3D7D2;border-radius:10px;padding:8px 10px;margin-bottom:10px;color:#8E2C20">
+        <b>${dg.length} 个条码重复</b>：${shown}${dg.length>3?` 等 ${dg.length} 个`:''}
+        <button class="lnk" id="pToDup" type="button" style="margin-left:6px">逐条查看处理</button></div>`; })()}
+    <div class="tbl-wrap" id="pWrap"></div>`;
+  const selKey='blf_prod_sel';
+  if(!window.__pSel) window.__pSel=new Set(JSON.parse(sessionStorage.getItem(selKey)||'[]'));
+  let list=[];
+  /* 只重画表格：输入框不重建，手机上打字不会掉焦点、不会闪退 */
+  const paint=()=>{
+    const kw=prodFilter.kw;
+    list=DB.products.filter(p=>prodHit(p,kw)&&(!prodFilter.cat||(p.cat||'其他')===prodFilter.cat));
+    const wrap=document.getElementById('pWrap'); if(!wrap) return;
+    wrap.innerHTML=`<table>
       <thead><tr>${canDeleteProduct()?'<th style="width:34px"><input type="checkbox" id="pAll" title="全选"></th>':''}<th>商品</th><th>分类</th><th class="num">进价</th><th class="num">售价</th>
         <th class="num">安全库存</th><th class="num">当前库存</th><th></th></tr></thead>
       <tbody>
       ${list.length?list.map(p=>{
-        const q=qtyInStore(currentStoreId,p.id);
+        const q=(p.cat===BK_FIN_CAT?bkQtyStore(currentStoreId,p.id):qtyInStore(currentStoreId,p.id));
         return `<tr>
           ${canDeleteProduct()?`<td><input type="checkbox" class="pchk" data-pid="${p.id}"></td>`:''}
-          <td><b>${esc(p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc(p.barcodes?.[0]||'-')}${p.shelfLife?` · 保质期 ${p.shelfLife} 天`:''}</div></td>
+          <td><b>${esc(p.name)}</b><div style="font-size:11px;color:#7A6A5C">${esc((p.barcodes||[])[0]||'-')}${p.shelfLife?` · 保质期 ${p.shelfLife} 天`:''}</div></td>
           <td>${esc(p.cat||'其他')}</td>
           <td class="num">¥${money(p.cost)}</td><td class="num">¥${money(p.price)}</td>
           <td class="num">${qu(p.safe,uOf(p))}</td>
-          <td class="num">${q<p.safe?`<span class="tag warn">${qu(q,uOf(p))}</span>`:qu(q,uOf(p))}</td>
+          <td class="num">${(p.cat!==BK_FIN_CAT&&q<p.safe)?`<span class="tag warn">${qu(q,uOf(p))}</span>`:qu(q,uOf(p))}${p.cat===BK_FIN_CAT?'<div style="font-size:10.5px;color:#A99C8F">拆解台账</div>':''}</td>
           <td style="white-space:nowrap"><button class="btn ghost sm" data-edit="${p.id}">编辑</button>
             ${canDeleteProduct()?`<button class="btn danger sm" data-pdel="${p.id}">删除</button>`:''}</td></tr>`;
       }).join(''):`<tr><td colspan="${canDeleteProduct()?8:7}"><div class="empty"><span class="big">▦</span>没有匹配的商品，换个关键词或新增</div></td></tr>`}
-      </tbody></table></div>`;
-  const selKey='blf_prod_sel';
-  if(!window.__pSel) window.__pSel=new Set(JSON.parse(sessionStorage.getItem(selKey)||'[]'));
-
-  el.querySelector('#pKw').oninput=e=>{
-    if(e.isComposing) return;
-    prodFilter.kw=e.target.value;
-    if(window.__pKwT) clearTimeout(window.__pKwT);
-    window.__pKwT=setTimeout(()=>render(),250);
+      </tbody></table>
+      <div id="pSum" style="font-size:11.5px;color:#A99C8F;padding:6px 2px">共 ${list.length} 个商品${prodFilter.kw?`（全部 ${DB.products.length} 个）`:''}</div>`;
+    wrap.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editProduct(b.dataset.edit));
+    wrap.querySelectorAll('[data-pdel]').forEach(b=>b.onclick=()=>deleteProduct(b.dataset.pdel));
+    bindProdSel();
   };
-  el.querySelector('#pCat').onchange=e=>{prodFilter.cat=e.target.value; render();};
+  /* 勾选 / 全选 / 批量删除 */
+  const bindProdSel=()=>{
+    const chks=[...document.querySelectorAll('#pWrap .pchk')];
+    const all=document.getElementById('pAll'), cnt=document.getElementById('pSelCnt'), bd=document.getElementById('pBatchDel');
+    const keep=()=>sessionStorage.setItem('blf_prod_sel',JSON.stringify([...window.__pSel]));
+    const sync=()=>{
+      if(cnt) cnt.textContent='已选 '+window.__pSel.size+' 项';
+      if(all){ all.checked=chks.length>0&&chks.every(c=>c.checked); all.indeterminate=!all.checked&&chks.some(c=>c.checked); }
+      if(bd){ bd.disabled=!window.__pSel.size; bd.style.opacity=window.__pSel.size?1:.45; }
+    };
+    chks.forEach(c=>{
+      c.checked=window.__pSel.has(c.dataset.pid);
+      c.onchange=()=>{ c.checked?window.__pSel.add(c.dataset.pid):window.__pSel.delete(c.dataset.pid); keep(); sync(); };
+    });
+    if(all) all.onchange=()=>{ chks.forEach(c=>{ c.checked=all.checked; all.checked?window.__pSel.add(c.dataset.pid):window.__pSel.delete(c.dataset.pid); }); keep(); sync(); };
+    if(bd) bd.onclick=()=>{
+      const ids=[...window.__pSel].filter(id=>DB.products.some(p=>p.id===id));
+      if(!ids.length){ toast('先勾选要删除的商品','err'); return; }
+      window.__pSel.clear(); keep();
+      deleteProducts(ids);
+    };
+    sync();
+  };
+  bindKwSearch(el.querySelector('#pKw'),v=>{ prodFilter.kw=v; paint(); });
+  const toDup=el.querySelector('#pToDup'); if(toDup) toDup.onclick=()=>go('barcode');
+  el.querySelector('#pCat').onchange=e=>{prodFilter.cat=e.target.value; paint();};
   el.querySelector('#pNew').onclick=()=>editProduct(null);
   el.querySelector('#pScan').onclick=()=>openScanner(code=>{
-    prodFilter.kw=code; render();
+    prodFilter.kw=code; const i=el.querySelector('#pKw'); if(i) i.value=code; paint();
     const p=findByCode(code);
     if(p) toast('已定位：'+p.name);
     else toast('未找到该条码对应的商品','err');
@@ -1882,35 +1974,14 @@ function viewProducts(el){
     e.target.value='';
     if(f) importDishes(f);
   };
-  el.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editProduct(b.dataset.edit));
-  el.querySelectorAll('[data-pdel]').forEach(b=>b.onclick=()=>deleteProduct(b.dataset.pdel));
-  /* 勾选 / 全选 / 批量删除 */
-  const chks=[...el.querySelectorAll('.pchk')];
-  const all=el.querySelector('#pAll'), cnt=el.querySelector('#pSelCnt'), bd=el.querySelector('#pBatchDel');
-  const keep=()=>sessionStorage.setItem('blf_prod_sel',JSON.stringify([...window.__pSel]));
-  const sync=()=>{
-    if(cnt) cnt.textContent='已选 '+window.__pSel.size+' 项';
-    if(all){ all.checked=chks.length>0&&chks.every(c=>c.checked); all.indeterminate=!all.checked&&chks.some(c=>c.checked); }
-    if(bd){ bd.disabled=!window.__pSel.size; bd.style.opacity=window.__pSel.size?1:.45; }
-  };
-  chks.forEach(c=>{
-    c.checked=window.__pSel.has(c.dataset.pid);
-    c.onchange=()=>{ c.checked?window.__pSel.add(c.dataset.pid):window.__pSel.delete(c.dataset.pid); keep(); sync(); };
-  });
-  if(all) all.onchange=()=>{ chks.forEach(c=>{ c.checked=all.checked; all.checked?window.__pSel.add(c.dataset.pid):window.__pSel.delete(c.dataset.pid); }); keep(); sync(); };
-  if(bd) bd.onclick=()=>{
-    const ids=[...window.__pSel].filter(id=>DB.products.some(p=>p.id===id));
-    if(!ids.length){ toast('先勾选要删除的商品','err'); return; }
-    window.__pSel.clear(); keep();
-    deleteProducts(ids);
-  };
-  sync();
+  paint();
 }
 function findByCode(code){
-  return DB.products.find(p=>p.barcodes.includes(code)||p.code===code);
+  return DB.products.find(p=>(p.barcodes||[]).includes(code)||p.code===code);
 }
+
 /* 火锅店常用分类 / 单位 */
-const CATS=['肉类','内脏','丸滑','海鲜','蔬菜','菌菇','豆制品','主食','调料','酒水','饮品','小吃','锅具耗材','其他'];
+const CATS=['肉类','内脏','丸滑','海鲜','蔬菜','菌菇','豆制品','主食','调料','酒水','饮品','小吃','锅具耗材','拆解成品','其他'];
 const UNITS=['斤','公斤','包','袋','罐','瓶','盒','箱','桶','扎','份','盘','件','条','提','颗','板','两'];
 const MEAT_UNITS=['斤','公斤'];                    // 肉类只能按斤 / 公斤
 /* 账号所属门店的仓库（按门店分，用于出入库下拉） */
@@ -1959,7 +2030,7 @@ function editProduct(id){
     ${id?`<div class="form-row two">
       <div class="field"><label>库存（可直接改，会记为库存调整）</label>
         <input class="input" id="fEditQty" type="number" step="0.01" value="${qtyOf((ws[0]||{}).id,p.id)}">
-        <div style="font-size:11.5px;color:#7A6A5C;margin-top:4px">本店合计 ${qu(qtyInStore(currentStoreId,p.id),uOf(p))}</div></div>
+        <div style="font-size:11.5px;color:#7A6A5C;margin-top:4px">本店合计 ${qu((p.cat===BK_FIN_CAT?bkQtyStore(currentStoreId,p.id):qtyInStore(currentStoreId,p.id)),uOf(p))}</div></div>
       <div class="field"><label>所在仓库</label>
         <select class="inp" id="fEditWh" style="width:100%">
           ${ws.length?ws.map(w=>`<option value="${w.id}">${esc(whLabel(w))} · 现存 ${qu(qtyOf(w.id,p.id),uOf(p))}</option>`).join(''):'<option value="">（没有可用仓库）</option>'}
@@ -2206,16 +2277,20 @@ function bindDocExpand(root){
     };
   });
 }
+/* 单据搜索：单号/供应商/部门/经手人/备注/单据里的商品名与条码，全模糊 */
+function docHit(d,kw){
+  kw=String(kw||'').trim(); if(!kw) return true;
+  if(kwHit([d.no,d.supplier,d.dept,d.user,d.outBy,d.note,d.status],kw)) return true;
+  return (d.items||[]).some(i=>{
+    const p=prod(i.pid)||{};
+    return kwHit([i.name,i.unit,p.name,p.code,prodBars(p),p.cat],kw);
+  });
+}
 function viewInbound(el){
   const ws=whsOf(currentStoreId).filter(w=>w.active);
   const kw=(inFilter.kw||'').trim();
   const all=DB.stockIn.filter(d=>d.storeId===currentStoreId);
-  const docs=all.filter(d=>{
-    if(!kw) return true;
-    const hit=(d.no||'').includes(kw)||(d.supplier||'').includes(kw)||(d.user||'').includes(kw)||(d.note||'').includes(kw)
-      ||(d.items||[]).some(i=>{const p=prod(i.pid); return p&&(p.name.includes(kw)||(p.barcodes||[]).some(b=>b.includes(kw)));});
-    return hit;
-  }).slice(0,40);
+  const docs=all.filter(d=>docHit(d,kw)).slice(0,40);
   el.innerHTML=`
     <div class="page-head"><h2>入库</h2><span class="sp"></span>
       <button class="btn ghost sm" id="iTmpl">下载模板</button>
@@ -2224,19 +2299,17 @@ function viewInbound(el){
       <button class="btn sm" id="iNew">+ 新建入库单</button>
       <input type="file" id="iFile" accept=".xlsx,.xls,.csv" style="display:none"></div>
     <div class="toolbar">
-      <input class="input" id="iKw" placeholder="搜单号 / 供应商 / 商品 / 经手人" value="${esc(kw)}" autocomplete="off">
+      <input class="input" id="iKw" type="search" enterkeyhint="search" placeholder="搜单号 / 供应商 / 商品 / 经手人" value="${esc(kw)}" autocomplete="off">
       <span style="flex:1"></span>
-      <span style="font-size:12.5px;color:#7A6A5C">共 ${docs.length} 张${kw?`（全部 ${all.length} 张）`:''}</span>
+      <span style="font-size:12.5px;color:#7A6A5C" id="iCnt">共 ${docs.length} 张${kw?`（全部 ${all.length} 张）`:''}</span>
     </div>
     <div class="tbl-wrap" id="iWrap"></div>`;
   const paint=()=>{
     const kw2=(inFilter.kw||'').trim();
-    const list=DB.stockIn.filter(d=>d.storeId===currentStoreId).filter(d=>{
-      if(!kw2) return true;
-      return (d.no||'').includes(kw2)||(d.supplier||'').includes(kw2)||(d.user||'').includes(kw2)||(d.note||'').includes(kw2)
-        ||(d.items||[]).some(i=>{const p=prod(i.pid); return p&&(p.name.includes(kw2)||(p.barcodes||[]).some(b=>b.includes(kw2)));});
-    }).slice(0,40);
+    const list=DB.stockIn.filter(d=>d.storeId===currentStoreId).filter(d=>docHit(d,kw2)).slice(0,40);
     const wrap=document.getElementById('iWrap'); if(!wrap) return;
+    const cnt=document.getElementById('iCnt');
+    if(cnt) cnt.textContent='共 '+list.length+' 张'+(kw2?'（全部 '+DB.stockIn.filter(d=>d.storeId===currentStoreId).length+' 张）':'');
     wrap.innerHTML=`<table>
       <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>供应商</th><th class="doc">品类/数量（各单位）</th><th class="num">金额</th><th>经手人</th><th>状态</th><th></th></tr></thead>
       <tbody>${list.length?list.map(d=>{
@@ -2247,18 +2320,13 @@ function viewInbound(el){
           <td>${esc(d.user)}</td>
           <td>${d.void?'<span class="tag gray">已作废</span>':'<span class="tag ok">已入库</span>'}</td>
           <td><button class="btn ghost sm" data-view-in="${d.id}">明细</button></td></tr>`;
-      }).join(''):`<tr><td colspan="9"><div class="empty"><span class="big">↓</span>${kw2?'没有匹配的入库单':'还没有入库单，点右上角新建'}</div></td></tr>`}</tbody>
+      }).join(''):`<tr><td colspan="7"><div class="empty"><span class="big">↓</span>${kw2?'没有匹配的入库单':'还没有入库单，点右上角新建'}</div></td></tr>`}</tbody>
     </table>`;
     wrap.querySelectorAll('[data-view-in]').forEach(b=>b.onclick=()=>viewDoc('in',b.dataset.viewIn));
     bindDocExpand(wrap);
     decorateTables(wrap);
   };
-  el.querySelector('#iKw').oninput=e=>{
-    if(e.isComposing) return;
-    inFilter.kw=e.target.value;
-    if(window.__inT) clearTimeout(window.__inT);
-    window.__inT=setTimeout(paint,180);
-  };
+  bindKwSearch(el.querySelector('#iKw'),v=>{ inFilter.kw=v; paint(); });
   el.querySelector('#iNew').onclick=()=>{ if(!ws.length){toast('请先在仓库管理里新增仓库','err');return;} newDoc('in'); };
   el.querySelector('#iExport').onclick=()=>exportDocs('in',DB.stockIn.filter(d=>d.storeId===currentStoreId).slice(0,40));
   el.querySelector('#iTmpl').onclick=()=>downloadDocTemplate('in');
@@ -2271,9 +2339,12 @@ function viewInbound(el){
 }
 
 /* ---------- 出库 ---------- */
+let outFilter={kw:''};
 function viewOutbound(el){
-  const docs=DB.stockOut.filter(d=>d.storeId===currentStoreId).slice(0,30);
   const ws=whsOf(currentStoreId).filter(w=>w.active);
+  const kw=(outFilter.kw||'').trim();
+  const all=DB.stockOut.filter(d=>d.storeId===currentStoreId);
+  const docs=all.filter(d=>docHit(d,kw)).slice(0,40);
   el.innerHTML=`
     <div class="page-head"><h2>出库</h2><span class="sp"></span>
       <button class="btn ghost sm" id="oTmpl">下载模板</button>
@@ -2281,17 +2352,34 @@ function viewOutbound(el){
       <button class="btn ghost sm" id="oExport">导出 Excel</button>
       <button class="btn sm" id="oNew">+ 新建出库单</button>
       <input type="file" id="oFile" accept=".xlsx,.xls,.csv" style="display:none"></div>
-    <div class="tbl-wrap"><table>
+    <div class="toolbar">
+      <input class="input" id="oKw" type="search" enterkeyhint="search" placeholder="搜单号 / 部门 / 商品 / 出库人" value="${esc(kw)}" autocomplete="off">
+      <span style="flex:1"></span>
+      <span style="font-size:12.5px;color:#7A6A5C" id="oCnt">共 ${docs.length} 张${kw?`（全部 ${all.length} 张）`:''}</span>
+    </div>
+    <div class="tbl-wrap" id="oWrap"></div>`;
+  const paint=()=>{
+    const kw2=(outFilter.kw||'').trim();
+    const list=DB.stockOut.filter(d=>d.storeId===currentStoreId).filter(d=>docHit(d,kw2)).slice(0,40);
+    const wrap=document.getElementById('oWrap'); if(!wrap) return;
+    const cnt=document.getElementById('oCnt');
+    if(cnt) cnt.textContent='共 '+list.length+' 张'+(kw2?'（全部 '+DB.stockOut.filter(d=>d.storeId===currentStoreId).length+' 张）':'');
+    wrap.innerHTML=`<table>
       <thead><tr><th>单号</th><th>仓库</th><th>时间</th><th>领用部门</th><th class="doc">品类/数量（各单位）</th><th>出库人</th><th>状态</th><th></th></tr></thead>
-      <tbody>${docs.length?docs.map(d=>`<tr>
+      <tbody>${list.length?list.map(d=>`<tr>
           <td style="font-family:ui-monospace,monospace">${esc(d.no)}</td>
           <td>${esc(wh(d.whId)?.name||'-')}</td><td>${fmtDate(d.date)}</td><td>${esc(d.dept||'-')}</td>
           <td class="doc-cell">${docItemsHtml(d)}</td>
           <td>${esc(d.outBy||d.approver||d.user)}</td>
           <td>${d.void?'<span class="tag gray">已作废</span>':'<span class="tag ok">已出库</span>'}</td>
           <td><button class="btn ghost sm" data-view-out="${d.id}">明细</button></td></tr>`).join('')
-        :`<tr><td colspan="8"><div class="empty"><span class="big">↑</span>还没有出库单，点右上角新建</div></td></tr>`}</tbody>
-    </table></div>`;
+        :`<tr><td colspan="8"><div class="empty"><span class="big">↑</span>${kw2?'没有匹配的出库单':'还没有出库单，点右上角新建'}</div></td></tr>`}</tbody>
+    </table>`;
+    wrap.querySelectorAll('[data-view-out]').forEach(b=>b.onclick=()=>viewDoc('out',b.dataset.viewOut));
+    bindDocExpand(wrap);
+    decorateTables(wrap);
+  };
+  bindKwSearch(el.querySelector('#oKw'),v=>{ outFilter.kw=v; paint(); });
   el.querySelector('#oNew').onclick=()=>{ if(!ws.length){toast('请先在仓库管理里新增仓库','err');return;} newDoc('out'); };
   el.querySelector('#oExport').onclick=()=>exportDocs('out',docs);
   el.querySelector('#oTmpl').onclick=()=>downloadDocTemplate('out');
@@ -2300,8 +2388,289 @@ function viewOutbound(el){
     const f=e.target.files&&e.target.files[0]; e.target.value='';
     if(f) importDoc('out',f);
   };
-  el.querySelectorAll('[data-view-out]').forEach(b=>b.onclick=()=>viewDoc('out',b.dataset.viewOut));
-  bindDocExpand(el);
+  paint();
+}
+
+/* ---------- 整只拆解：整只原料按拆解单变成多种成品，损耗单独登记 ---------- */
+let bkFilter={kw:''};
+function rawCandidates(){
+  const WHOLE=['只','头','扇','条','腔'];          // 整只类单位
+  const BAD=/保鲜膜|保鲜袋|锡纸|油纸|手套|打包|打包盒|餐盒|袋子|纸巾|牙签|吸管/;
+  return DB.products.filter(p=>{
+    const c=String(p.cat||''), u=String(p.unit||''), n=String(p.name||'');
+    if(BAD.test(n)) return false;                  // 包材耗材不当原料
+    if(c.indexOf('原料')<0) return false;          // 分类必须是「原料」
+    return WHOLE.indexOf(u)>=0;                    // 且单位是整只（只/头/扇/条/腔）
+  });
+}
+function bkBrief(d){
+  const it=(d.items||[]);
+  if(!it.length) return '无产出';
+  const txt=it.slice(0,3).map(i=>{ const p=prod(i.pid)||{}; return esc(i.name||p.name)+' '+qu(i.qty,i.unit||uOf(p)); }).join('、');
+  return txt+(it.length>3?` 等 ${it.length} 项`:'');
+}
+function viewBreakdown(el){
+  if(!Array.isArray(DB.breaks)) DB.breaks=[];
+  const ws=whsOf(currentStoreId).filter(w=>w.active);
+  const kw=(bkFilter.kw||'').trim();
+  const all=DB.breaks.filter(d=>d.storeId===currentStoreId);
+  const docs=all.filter(d=>kw?kwHit([d.no,d.user,(d.raw||{}).name,(d.loss||{}).reason,(d.memo||''),(d.items||[]).map(i=>i.name)],kw):true).slice(0,40);
+  el.innerHTML=`
+    <div class="page-head"><h2>整只拆解</h2><span class="sp"></span>
+      <button class="btn ghost sm" id="bkRawBtn">+ 新增整只原料</button>
+      <button class="btn sm" id="bkNew">+ 新建拆解单</button></div>
+    <div style="font-size:12.5px;color:#7A6A5C;line-height:1.9;background:#FDF9F4;border:1px solid #F1EAE0;border-radius:10px;padding:8px 10px;margin-bottom:10px">
+      整只按「原料」入库，出货时走这里的拆解单：<b>只扣整只原料，成品按固定 10 项（羊脖肉/上脑/里脊…）填斤数入库</b>，进「${BK_FIN_CAT}」分类单独记账，<b>不并入大库存</b>；一项成品都不填，这张单就按<b>整只入库</b>记。
+    </div>
+    ${(()=>{
+      ensureBkFin();
+      const ws2=whsOf(currentStoreId).filter(w=>w.active);
+      const rows=bkRows().map(r=>{
+        const p2=prod(r.pid); if(!p2||ws2.every(w=>w.id!==r.whId)) return null;
+        if((Number(r.qty)||0)<=0) return null;
+        const w=ws2.find(x=>x.id===r.whId);
+        return {d:{n:p2.name}, pid:r.pid, lines:[{w:w, q:r.qty, c:r.cost||0}]};
+      }).filter(Boolean);
+      const body=rows.length?rows.map(r=>`<div style="display:flex;gap:10px;align-items:baseline;padding:5px 0;border-bottom:1px dashed #F1EAE0">
+          <b style="width:56px;font-size:12.5px">${esc(r.d.n)}</b>
+          <div style="flex:1;font-size:12px;color:#5A4B3F">${r.lines.map(x=>`${esc(x.w.name)} <b>${qu(x.q,'斤')}</b>`+(x.c?' <span style="color:#A99C8F">¥'+money(x.c)+'/斤</span>':'')).join('　')}</div>
+        </div>`).join(''):'<div style="font-size:12px;color:#A99C8F;padding:4px 0">暂无拆解成品，提交拆解单后这里显示</div>';
+      return `<div style="background:#fff;border:1px solid #F1EAE0;border-radius:12px;padding:9px 12px;margin-bottom:10px">
+        <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:4px"><span style="font-size:13px;font-weight:600">拆解成品台账</span>
+          <span style="font-size:11.5px;color:#A99C8F">单独记账 · 不计入大库存 · 分类「${BK_FIN_CAT}」</span></div>${body}</div>`;})()}
+    <div class="toolbar">
+      <input class="input" id="bkKw" type="search" enterkeyhint="search" placeholder="搜单号 / 原料 / 成品 / 经手人" value="${esc(kw)}" autocomplete="off">
+      <span style="flex:1"></span>
+      <span style="font-size:12.5px;color:#7A6A5C" id="bkCnt">共 ${docs.length} 张${kw?`（全部 ${all.length} 张）`:''}</span>
+    </div>
+    <div class="tbl-wrap" id="bkWrap"></div>`;
+  const paint=()=>{
+    const kw2=(bkFilter.kw||'').trim();
+    const list=DB.breaks.filter(d=>d.storeId===currentStoreId)
+      .filter(d=>kw2?kwHit([d.no,d.user,(d.raw||{}).name,(d.loss||{}).reason,(d.memo||''),(d.items||[]).map(i=>i.name)],kw2):true)
+      .slice(0,40);
+    const wrap=document.getElementById('bkWrap'); if(!wrap) return;
+    const cnt=document.getElementById('bkCnt');
+    if(cnt) cnt.textContent='共 '+list.length+' 张'+(kw2?'（全部 '+DB.breaks.filter(d=>d.storeId===currentStoreId).length+' 张）':'');
+    wrap.innerHTML=`<table class="bk-tbl">
+      <thead><tr><th>单号</th><th>原料（整只）</th><th class="doc">拆出的成品</th><th>损耗</th><th class="num">原料成本</th><th>经手</th><th></th></tr></thead>
+      <tbody>${list.length?list.map(d=>{
+        const r=d.raw||{}, L=d.loss||{};
+        return `<tr>
+          <td><div style="font-family:ui-monospace,monospace;white-space:nowrap">${esc(d.no)}${d.type==='in'?' <span class="tag ok" style="font-size:9.5px;vertical-align:middle">入库</span>':''}</div>
+            <div style="font-size:10.5px;color:#A99C8F;line-height:1.6">${fmtDate(d.date)}</div>
+            <div style="font-size:10.5px;color:#A99C8F">${esc(wh(d.whId)?.name||'-')}</div></td>
+          <td><b>${esc(r.name||'-')}</b><div style="font-size:11px;color:#7A6A5C">${qu(r.qty||0,r.unit||'')}${r.weight?' · 净重 '+r.weight+' 公斤':''}</div></td>
+          <td class="doc-cell">${(d.items||[]).length?`<div class="doc-items"><div class="di-brief">${bkBrief(d)}</div>
+            <div class="di-sub">共 ${d.items.length} 项</div></div>`:`<span class="tag gray">整只入库</span><div class="di-sub">未拆解</div>`}</td>
+          <td>${L.qty?`<span class="tag warn">${qu(L.qty,L.unit||'公斤')}</span><div style="font-size:10.5px;color:#A99C8F">${esc(L.reason||'')}</div>`:'<span style="color:#CFC4B6">—</span>'}</td>
+          <td class="num">${d.type==='in'?'<span style="color:#1F7A4D">+¥'+money(d.cost)+'</span>':'¥'+money(d.cost)}</td>
+          <td>${esc(d.user||'-')}</td>
+          <td><button class="btn ghost sm" data-view-bk="${d.id}">明细</button></td></tr>`;
+      }).join(''):`<tr><td colspan="7"><div class="empty"><span class="big">✂</span>${kw2?'没有匹配的拆解单':'还没有拆解单，点右上角新建'}</div></td></tr>`}</tbody>
+    </table>`;
+    wrap.querySelectorAll('[data-view-bk]').forEach(b=>b.onclick=()=>openBreakDetail(b.dataset.viewBk));
+    decorateTables(wrap);
+  };
+  bindKwSearch(el.querySelector('#bkKw'),v=>{ bkFilter.kw=v; paint(); });
+  el.querySelector('#bkNew').onclick=()=>startBreakdown();
+  el.querySelector('#bkRawBtn').onclick=()=>addRawSheep();
+  paint();
+}
+/* 新建整只原料（分类=原料，单位=只，之后去「入库」录入到货） */
+async function addRawSheep(){
+  const has=DB.products.some(p=>p.name==='整羊');
+  if(has){ toast('商品里已经有「整羊」了，直接去「入库」录到货即可'); return; }
+  if(!(await askConfirm('新增整只原料？','会在商品管理里加一个「整羊」，分类「原料」、单位「只」、进价先按 0 记。\n\n建好之后去「入库」把到货的整只录进去，再在本页做拆解单。',{ok:'新增整羊'}))) return;
+  const code=nextAutoCode();
+  DB.products.unshift({id:uid('pd'),name:'整羊',cat:'原料',spec:'',unit:'只',barcodes:[code],code:code.slice(-6),
+    safe:0,cost:0,price:0,shelfLife:0,createdAt:nowStr()});
+  save(); log('新增商品','整羊 · 原料 · 单位只');
+  render(); toast('已新增「整羊」，去「入库」录到货');
+}
+/* ===== 拆解成品：固定清单 + 独立库存（不并入大库存） ===== */
+const BK_FIN_CAT='拆解成品';
+const BK_FIN=[{n:'羊脖肉',u:'斤'},{n:'上脑',u:'斤'},{n:'外脊',u:'斤'},{n:'里脊',u:'斤'},{n:'羊腩',u:'斤'},
+  {n:'后腿肉',u:'斤'},{n:'羊肩肉',u:'斤'},{n:'腱子肉',u:'斤'},{n:'羊骨',u:'斤'},{n:'羊油',u:'斤'}];
+function bkFinId(n){ return 'bkf_'+h32(BK_FIN_CAT+'|'+n); }
+function bkFinDef(n){ return BK_FIN.find(d=>d.n===n); }
+/* 固定成品在「商品管理」里各建一条，分类统一为「拆解成品」 */
+function ensureBkFin(){
+  if(!DB.products) DB.products=[];
+  BK_FIN.forEach(d=>{
+    const id=bkFinId(d.n);
+    if(!DB.products.some(p=>p.id===id))
+      DB.products.push({id:id,name:d.n,cat:BK_FIN_CAT,spec:'',unit:d.u,barcodes:[],code:'',safe:0,cost:0,price:0,shelfLife:0,createdAt:nowStr()});
+  });
+  /* 清掉已经不是预设项的旧成品（有台账数量的保留，避免丢数） */
+  DB.products=DB.products.filter(p=>{
+    if(p.cat!==BK_FIN_CAT||!String(p.id).startsWith('bkf_')) return true;
+    if(BK_FIN.some(d=>bkFinId(d.n)===p.id)) return true;
+    return bkRows().some(r=>r.pid===p.id&&(Number(r.qty)||0)>0);
+  });
+}
+function bkRows(){ if(!Array.isArray(DB.bkStock)) DB.bkStock=[]; return DB.bkStock; }
+function bkRow(whId,pid){ return bkRows().find(r=>r.whId===whId&&r.pid===pid); }
+function bkQty(whId,pid){ const r=bkRow(whId,pid); return r?(Number(r.qty)||0):0; }
+function bkQtyStore(storeId,pid){ return (whsOf(storeId)||[]).reduce((a,w)=>a+bkQty(w.id,pid),0); }
+/* 成品记账：进「拆解成品」台账，按加权平均记单价，不进 DB.stock */
+function bkAdd(whId,pid,qty,cost){
+  let r=bkRow(whId,pid);
+  if(!r){ r={id:uid('bks'),whId:whId,pid:pid,qty:0,cost:0}; bkRows().push(r); }
+  const before=Number(r.qty)||0, bc=Number(r.cost)||0;
+  const after=Math.round((before+qty)*1000)/1000;
+  r.qty=after;
+  if(after>0&&cost!==undefined) r.cost=Math.round(((before*bc+qty*cost)/after)*100)/100;
+}
+/* 新建拆解单 */
+function startBreakdown(){
+  const ws=whsOf(currentStoreId).filter(w=>w.active);
+  if(!ws.length){ toast('请先在仓库管理里新增仓库','err'); return; }
+  const raws=rawCandidates();
+  if(!raws.length){ toast('还没有整只原料（分类「原料」、单位「只」），先点「+ 新增整只原料」','err'); return; }
+  ensureBkFin();
+  const opt=(arr)=>arr.map(p=>`<option value="${p.id}">${esc(p.name)}（单位 ${esc(p.unit||'')}）</option>`).join('');
+  modal('新建拆解单', `
+    <div class="form-row two">
+      <div class="field"><label>仓库 *</label><select class="inp" id="bkWh" style="width:100%">${ws.map(w=>`<option value="${w.id}">${esc(whLabel(w))}</option>`).join('')}</select></div>
+      <div class="field"><label>原料（整只）*</label><select class="inp" id="bkRaw" style="width:100%">${opt(raws)}</select>
+        <div style="font-size:11.5px;color:#A99C8F;margin-top:4px" id="bkRawTip"></div></div>
+    </div>
+    <div class="form-row two">
+      <div class="field"><label>拆解数量（只）*</label><input class="input" id="bkQty" type="number" step="1" min="1" value="1"></div>
+      <div class="field"><label>整只净重（公斤，选填）</label><input class="input" id="bkWeight" type="number" step="0.1" placeholder="如 25"></div>
+    </div>
+    <div class="field"><label>拆出的成品（只填斤数，空着就是没有；全空=整只入库）</label>
+      <div id="bkFinBox" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px"></div>
+      <div style="font-size:11.5px;color:#A99C8F;margin-top:6px">成品固定这 10 项，记在「${BK_FIN_CAT}」分类，<b>单独记账、不并入大库存</b>；一项都不填，这张单就按<b>整只入库</b>记</div>
+    </div>
+    <div class="field"><label>损耗（单独登记，不再重复扣库存）</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input class="input" id="bkLossQ" type="number" step="0.01" min="0" placeholder="0" style="width:110px">
+        <input class="input" id="bkLossU" value="公斤" style="width:78px">
+        <input class="input" id="bkLossR" placeholder="原因，如：剔骨 / 血水 / 边角料" style="flex:1">
+      </div>
+    </div>
+    <div id="bkSum" style="font-size:12.5px;color:#7A6A5C;line-height:1.9;background:#FDF9F4;border:1px solid #F1EAE0;border-radius:10px;padding:8px 10px"></div>
+    <div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn" id="bkSave">提交拆解</button></div>`,()=>{
+    const whSel=document.getElementById('bkWh'), rawSel=document.getElementById('bkRaw');
+    const qtyEl=document.getElementById('bkQty'), wEl=document.getElementById('bkWeight');
+    const finBox=document.getElementById('bkFinBox');
+    finBox.innerHTML=BK_FIN.map(d=>`<div class="bk-fin-row">
+      <span class="bk-fin-name">${esc(d.n)}</span>
+      <input class="inp" data-fq="${esc(d.n)}" type="number" step="0.01" min="0" placeholder="斤数">
+      <span class="bk-fin-u">${esc(d.u)}</span></div>`).join('');
+    const rawTip=()=>{
+      const p=prod(rawSel.value)||{}, q=qtyOf(whSel.value,rawSel.value);
+      const c=DB.stock[stockKey(whSel.value,rawSel.value)]?.cost??p.cost??0;
+      const tip=document.getElementById('bkRawTip');
+      if(tip) tip.innerHTML='现存 <b>'+qu(q,uOf(p))+'</b> · 进价 ¥'+money(c)+'/'+(p.unit||'只');
+    };
+    const finList=()=>[...finBox.querySelectorAll('[data-fq]')].map(i=>({name:i.dataset.fq,qty:Number(i.value)||0}))
+      .filter(x=>x.qty>0);
+    const sum=()=>{
+      const p=prod(rawSel.value)||{};
+      const c=DB.stock[stockKey(whSel.value,rawSel.value)]?.cost??p.cost??0;
+      const n=Number(qtyEl.value)||0, total=Math.round(c*n*100)/100;
+      const ok=finList();
+      const q=ok.reduce((a,l)=>a+l.qty,0);
+      const btn=document.getElementById('bkSave'); if(btn) btn.textContent=ok.length?'提交拆解':'整只入库';
+      const box=document.getElementById('bkSum');
+      if(box) box.innerHTML=ok.length?['原料：'+esc(p.name||'-')+' × '+n+(p.unit||'只')+'　成本合计 ¥'+money(total),
+        '拆出成品：'+ok.length+' 项　合计 '+qty(q)+'　单只成本 ¥'+money(n?total/n:0),
+        '成品按斤数占比分摊成本，只进「'+BK_FIN_CAT+'」，不加大库存'].join('<br>')
+        :['原料：'+esc(p.name||'-')+' × '+n+(p.unit||'只'),
+        '<b>没填成品 → 这张单按整只入库</b>：原料 +'+n+(p.unit||'只')+'，成本按进价 ¥'+money(c)+'/'+(p.unit||'只')].join('<br>');
+    };
+    whSel.onchange=()=>{ rawTip(); sum(); };
+    rawSel.onchange=()=>{ rawTip(); sum(); };
+    qtyEl.oninput=sum; wEl.oninput=sum;
+    finBox.querySelectorAll('[data-fq]').forEach(i=>i.oninput=sum);
+    rawTip(); sum();
+
+    document.getElementById('bkSave').onclick=async()=>{
+      const whId=whSel.value, rawPid=rawSel.value;
+      const rawP=prod(rawPid);
+      if(!rawP){ toast('请选择原料','err'); return; }
+      const n=Number(qtyEl.value)||0;
+      if(n<=0){ toast('拆解数量要大于 0','err'); return; }
+      const picked=finList();
+      const wholeIn=!picked.length;      // 一项成品都没填 = 整只入库
+      if(!wholeIn){
+        const have=qtyOf(whId,rawPid);
+        if(n>have+1e-6){ toast('「'+rawP.name+'」现存只有 '+qu(have,uOf(rawP))+'，不够拆','err'); return; }
+      }
+      const items=picked.map(x=>{
+        const d=bkFinDef(x.name)||{u:'斤'};
+        return {pid:bkFinId(x.name),name:x.name,qty:Math.round(x.qty*1000)/1000,unit:d.u};
+      });
+      const lossQ=Math.max(0,Math.round((Number(document.getElementById('bkLossQ').value)||0)*100)/100);
+      const lossU=(document.getElementById('bkLossU').value||'公斤').trim();
+      const lossR=(document.getElementById('bkLossR').value||'').trim();
+      const weight=Math.max(0,Number(wEl.value)||0);
+      if(weight&&lossQ>weight){ toast('损耗（'+lossQ+lossU+'）不能大于整只净重 '+weight+' 公斤','err'); return; }
+
+      const cost0=DB.stock[stockKey(whId,rawPid)]?.cost??rawP.cost??0;
+      const total=Math.round(cost0*n*100)/100;
+      const sumQ=items.reduce((a,i)=>a+i.qty,0);
+      const txt=wholeIn
+        ? ['原料：'+rawP.name+' × '+n+uOf(rawP)+'（整只入库）','成品：无（不拆，整只直接进库存）',
+           '\n确认后：'+rawP.name+' 加 '+n+uOf(rawP)+'，按进价 ¥'+money(cost0)+'/'+uOf(rawP)+' 记成本。'].join('\n')
+        : ['原料：'+rawP.name+' × '+n+uOf(rawP)+'　成本 ¥'+money(total),
+           '成品：'+items.length+' 项　合计 '+qty(sumQ),
+           items.map(i=>'  · '+i.name+'  '+qu(i.qty,i.unit)).join('\n'),
+           lossQ?('损耗：'+lossQ+lossU+(lossR?'（'+lossR+'）':'')):'损耗：无',
+           '\n确认后：原料扣 '+n+uOf(rawP)+'；成品进「'+BK_FIN_CAT+'」台账，不计入大库存；损耗只登记不再扣一次。'].join('\n');
+      if(!(await askConfirm(wholeIn?'确认整只入库？':'确认提交拆解单？', txt,{ok:wholeIn?'整只入库':'提交拆解'}))) return;
+
+      ensureBkFin();
+      const no=nextNo('bk');
+      if(wholeIn){
+        /* 没成品：这张单算入库，原料只数变多，成本按进价加权 */
+        setQty(whId,rawPid,n,{no:no});
+        const k=stockKey(whId,rawPid), r=DB.stock[k], before=(Number(r.qty)||0)-n;
+        if(r&&r.qty>0) r.cost=Math.round((((before>0?before:0)*cost0+n*cost0)/r.qty)*100)/100;
+      }else{
+        setQty(whId,rawPid,-n,{});                                // 只扣原料
+        items.forEach(i=>{
+          const share=sumQ?total*(i.qty/sumQ):0;
+          const unitCost=i.qty?Math.round((share/i.qty)*100)/100:0;
+          bkAdd(whId,i.pid,i.qty,unitCost);                        // 成品进独立台账
+        });
+      }
+      const doc={id:uid('bk'),no:no,type:wholeIn?'in':'out',storeId:currentStoreId,whId:whId,date:nowStr(),user:CUR.name,
+        raw:{pid:rawPid,name:rawP.name,qty:n,unit:uOf(rawP),weight:weight},
+        items:items,cost:total,loss:{qty:lossQ,unit:lossU,reason:lossR},memo:'',void:false};
+      DB.breaks.unshift(doc);
+      log(wholeIn?'整只入库':'整只拆解',no+' '+rawP.name+' '+(wholeIn?'+':'')+n+uOf(rawP)+(wholeIn?'（未拆，整只入库）':' → '+items.length+' 项成品')+(lossQ?' · 损耗 '+lossQ+lossU:''));
+      save(); closeModal(); render();
+      toast(wholeIn?('已入库：'+rawP.name+' +'+n+uOf(rawP)):('拆解完成：'+rawP.name+' 扣 '+n+uOf(rawP)+'，'+items.length+' 项成品已进「'+BK_FIN_CAT+'」'+(lossQ?'，损耗 '+lossQ+lossU+' 已登记':'')));
+    };
+  });
+}
+
+/* 拆解单明细 */
+function openBreakDetail(id){
+  const d=(DB.breaks||[]).find(x=>x.id===id); if(!d) return;
+  const r=d.raw||{}, L=d.loss||{};
+  const rows=(d.items||[]).map(i=>{ const p=prod(i.pid)||{}; return `<tr>
+    <td><b>${esc(i.name||p.name||'已删商品')}</b></td>
+    <td class="num">${qu(i.qty,i.unit||uOf(p))}</td>
+    <td class="num">${uOf(p)?('¥'+money(i.qty?((d.cost||0)*(i.qty/(d.items||[]).reduce((a,x)=>a+x.qty,0))):0)):'-'}</td></tr>`; }).join('');
+  const isIn=d.type==='in';
+  modal((isIn?'整只入库单 ':'拆解单 ')+d.no, `
+    <div style="font-size:12.5px;color:#7A6A5C;line-height:2;margin-bottom:10px">
+      时间：${esc(fmtDate(d.date))}　仓库：${esc(wh(d.whId)?.name||'-')}　经手人：${esc(d.user||'-')}<br>
+      原料：<b>${esc(r.name||'-')}</b> × ${qu(r.qty||0,r.unit||'')}${isIn?'（整只入库，未拆）':''}${r.weight?'　净重 '+r.weight+' 公斤':''}<br>
+      ${isIn?'入库金额':'原料成本'}：<b>¥${money(d.cost)}</b>
+      ${L.qty?`　损耗：<span class="tag warn">${qu(L.qty,L.unit||'公斤')}</span> ${esc(L.reason||'')}`:''}
+    </div>
+    <div class="tbl-wrap"><table>
+      <thead><tr><th>拆出的成品</th><th class="num">数量</th><th class="num">分摊金额</th></tr></thead>
+      <tbody>${rows||`<tr><td colspan="3"><div class="empty">${isIn?'整只直接入库，没有拆解成品':'没有成品'}</div></td></tr>`}</tbody>
+    </table></div>
+    <div style="font-size:11.5px;color:#A99C8F;margin-top:8px">${isIn?'这张单只是整只入库，原料只数已加到大库存，没有拆解产出。':'以上成品记在「'+BK_FIN_CAT+'」台账，<b>不计入大库存</b>；损耗只登记在这张单上，没有额外扣库存。'}</div>
+    <div class="modal-foot"><button class="btn ghost" data-close>关闭</button></div>`);
 }
 
 /* ---------- 采购台账 ---------- */
@@ -2312,7 +2681,7 @@ function viewPurchase(el){
   const all=DB.purchases.filter(r=>r.storeId===currentStoreId);
   const kw=(purFilter.kw||'').trim();
   const rows=all.filter(r=>(!purFilter.month||(r.date||'').startsWith(purFilter.month))
-      &&(!kw||r.name.includes(kw)||(r.supplier||'').includes(kw)))
+      && kwHit([r.name,r.supplier,r.unit,r.note,r.user],kw))
     .sort((a,b)=>(b.date||'')>(a.date||'')?1:-1);
   const sum=rows.reduce((a,r)=>a+(Number(r.amount)||0),0);
   const qsum=rows.reduce((a,r)=>a+(Number(r.qty)||0),0);
@@ -2345,12 +2714,12 @@ function viewPurchase(el){
         <td class="num">${r.qty?('¥'+money((Number(r.amount)||0)/Number(r.qty))):'-'}</td>
         <td>${esc(r.user||'-')}</td><td>${esc(r.note||'')}</td>
         <td><button class="btn ghost sm" data-pdel="${r.id}">删除</button></td></tr>`).join('')
-      :`<tr><td colspan="9"><div class="empty"><span class="big">¥</span>本期还没有采购记录，点右上角新增或导入</div></td></tr>`}</tbody>
+      :`<tr><td colspan="7"><div class="empty"><span class="big">¥</span>本期还没有采购记录，点右上角新增或导入</div></td></tr>`}</tbody>
     </table></div>
     <div style="font-size:11.5px;color:#A99C8F;margin-top:8px">合计 ${rows.length} 条 · ¥${money(sum)}</div>`;
   el.querySelector('#pMonth').onchange=e=>{purFilter.month=e.target.value; render();};
   el.querySelector('#pAll').onclick=()=>{purFilter.month=''; render();};
-  el.querySelector('#pKw').oninput=e=>{purFilter.kw=e.target.value; render();};
+  bindKwSearch(el.querySelector('#pKw'),v=>{purFilter.kw=v; render();});
   el.querySelector('#pNew').onclick=()=>newPurchase();
   el.querySelector('#pExport').onclick=()=>exportPurchase(rows);
   el.querySelector('#pTmpl').onclick=()=>downloadPurchaseTemplate();
@@ -2567,23 +2936,24 @@ function newDoc(kind){
       const kw=search.value.trim();
       const box=document.getElementById('docPick');
       if(!kw){ box.innerHTML=''; return; }
-      const list=DB.products.filter(p=>p.name.includes(kw)||(p.barcodes||[]).some(b=>b.includes(kw))||(p.code||'').includes(kw)).slice(0,6);
+      const list=DB.products.filter(p=>p.cat!==BK_FIN_CAT&&prodHit(p,kw)).slice(0,8);
       box.innerHTML=list.length?list.map(p=>`<div class="list-item" style="cursor:pointer" data-pick="${p.id}">
-          <div class="g"><b>${esc(p.name)}</b><small>${esc(p.cat||'')} · 现存 ${qu(qtyOf(document.getElementById('docWh').value,p.id),uOf(p))}</small></div>
+          <div class="g"><b>${esc(p.name)}</b><small>${esc(p.cat||'')} · 现存 ${qu(qtyOf(document.getElementById('docWh').value,p.id),uOf(p))}${((p.barcodes||[]).some(b=>b&&dupOfCode(b)>1))?' <span class="tag err">条码重复</span>':''}</small></div>
           <span class="btn ghost sm">加入</span></div>`).join('')
         :`<div style="font-size:12.5px;color:#B02A1D;padding:8px 0">没有匹配商品。
            <button class="btn ghost sm" id="mkNew">立即新建商品</button></div>`;
       box.querySelectorAll('[data-pick]').forEach(r=>r.onclick=()=>addProduct(prod(r.dataset.pick)));
       const mk=box.querySelector('#mkNew'); if(mk) mk.onclick=()=>{closeModal(); editProduct(null);};
     };
-    search.oninput=showPick;
+    bindKwSearch(search,()=>showPick());
     search.onkeydown=e=>{
       if(e.key==='Enter'){
         e.preventDefault();
         const v=search.value.trim();
-        const list=DB.products.filter(p=>(p.barcodes||[]).includes(v)||p.code===v);
+        const list=DB.products.filter(p=>p.cat!==BK_FIN_CAT&&((p.barcodes||[]).includes(v)||p.code===v));
         if(list.length===1){ addProduct(list[0]); return; }
-        const byName=DB.products.filter(p=>p.name===v);
+        if(list.length>1){ toast('这个条码对应 '+list.length+' 个商品，请在下面点选正确的那个','err'); }
+        const byName=DB.products.filter(p=>p.cat!==BK_FIN_CAT&&p.name===v);
         if(byName.length===1){ addProduct(byName[0]); return; }
         showPick();
       }
@@ -2715,12 +3085,13 @@ function stockRows(){
   const ws=whsOf(currentStoreId);
   const rows=[];
   DB.products.forEach(p=>{
+    if(p.cat===BK_FIN_CAT) return;   // 拆解成品走独立台账，不进大库存
     ws.forEach(w=>{
       const q=qtyOf(w.id,p.id);
       if(stockFilter.wh&&w.id!==stockFilter.wh) return;
       if(stockFilter.cat&&p.cat!==stockFilter.cat) return;
       const kw=stockFilter.kw.trim();
-      if(kw&&!(p.name.includes(kw)||p.barcodes.some(b=>b.includes(kw))||(p.code||'').includes(kw))) return;
+      if(kw&&!prodHit(p,kw)) return;
       if(q<=0&&stockFilter.wh!==''&&!kw) return;
       rows.push({p,w,q,cost:DB.stock[stockKey(w.id,p.id)]?.cost??p.cost});
     });
@@ -2759,19 +3130,14 @@ function viewStock(el){
         <td>${r.q<r.p.safe?'<span class="tag warn">偏低</span>':'<span class="tag ok">正常</span>'}</td>
         <td>${ef?(dl<0?`<span class="tag err">过期${Math.abs(dl)}天</span>`:dl<=7?`<span class="tag warn">${esc(ef.exp)} · 剩${dl}天</span>`:`<span style="font-size:11.5px;color:#7A6A5C">${esc(ef.exp)} · 剩${dl}天</span>`) + (bs.length>1?`<div style="font-size:10.5px;color:#A99C8F">${bs.length} 个批次</div>`:''):'<span style="color:#CFC4B6">—</span>'}</td>
         <td><button class="btn ghost sm" data-flow="${r.p.id}|${r.w.id}">流水</button></td></tr>`;}).join('')
-      :`<tr><td colspan="9"><div class="empty"><span class="big">☰</span>没有匹配的库存记录</div></td></tr>`}</tbody></table>`;
+      :`<tr><td colspan="7"><div class="empty"><span class="big">☰</span>没有匹配的库存记录</div></td></tr>`}</tbody></table>`;
     wrap.querySelectorAll('[data-flow]').forEach(b=>b.onclick=()=>{
       const [pid,whId]=b.dataset.flow.split('|'); flowOf(pid,whId);
     });
     decorateTables(wrap);
   };
   const kwEl=el.querySelector('#sKw');
-  kwEl.oninput=e=>{
-    if(e.isComposing) return;                       // 中文输入法组字中不刷新
-    stockFilter.kw=e.target.value;
-    if(window.__stT) clearTimeout(window.__stT);
-    window.__stT=setTimeout(paint,180);
-  };
+  bindKwSearch(kwEl,v=>{ stockFilter.kw=v; paint(); });
   el.querySelector('#sWh').onchange=e=>{stockFilter.wh=e.target.value; paint();};
   el.querySelector('#sCat').onchange=e=>{stockFilter.cat=e.target.value; paint();};
   el.querySelector('#sScan').onclick=()=>openScanner(code=>{stockFilter.kw=code; if(kwEl) kwEl.value=code; paint();});
@@ -2883,10 +3249,7 @@ function startStocktake(ws){
       const whId=document.getElementById('tkWh').value;
       const box=document.getElementById('tkList');
       const kw=document.getElementById('tkScanKw').value.trim();
-      const list=DB.products.filter(p=>{
-        if(!kw) return qtyOf(whId,p.id)>0||DB.stock[stockKey(whId,p.id)];
-        return qtyOf(whId,p.id)>0?findHit(p,kw):findHit(p,kw);
-      });
+      const list=DB.products.filter(p=>p.cat!==BK_FIN_CAT&&(kw?prodHit(p,kw):(qtyOf(whId,p.id)>0||DB.stock[stockKey(whId,p.id)])));
       box.innerHTML=list.length?list.map(p=>{
         const book=qtyOf(whId,p.id);
         const real=state[p.id]!==undefined?state[p.id]:book;
@@ -2896,13 +3259,18 @@ function startStocktake(ws){
             ${diff?'<span class="tag '+(diff>0?'ok':'err')+'">'+(diff>0?'盘盈 ':'盘亏 ')+qu(Math.abs(diff),uOf(p))+'</span>':''}</small></div>
           <input class="inp" style="width:96px" type="number" step="0.01" value="${real}" data-real="${p.id}"></div>`;
       }).join(''):'<div class="empty" style="padding:18px">该仓库暂无商品</div>';
+      /* 改实际数量只更新差异标签，不重画列表，手机上输入不掉焦点 */
       box.querySelectorAll('[data-real]').forEach(inp=>inp.oninput=e=>{
-        state[e.target.dataset.real]=Number(e.target.value)||0; draw();
+        const pid=e.target.dataset.real;
+        state[pid]=Number(e.target.value)||0;
+        const row=e.target.closest('.list-item'); if(!row) return;
+        const book=qtyOf(whId,pid), diff=Math.round((state[pid]-book)*1000)/1000;
+        const sm=row.querySelector('small');
+        if(sm) sm.innerHTML='账面 '+qu(book,uOf(prod(pid)||{}))+(diff?'<span class="tag '+(diff>0?'ok':'err')+'">'+(diff>0?'盘盈 ':'盘亏 ')+qu(Math.abs(diff),uOf(prod(pid)||{}))+'</span>':'');
       });
     };
-    function findHit(p,kw){ return p.name.includes(kw)||p.barcodes.some(b=>b.includes(kw))||p.code.includes(kw); }
     document.getElementById('tkWh').onchange=()=>{Object.keys(state).forEach(k=>delete state[k]); draw();};
-    document.getElementById('tkScanKw').oninput=draw;
+    bindKwSearch(document.getElementById('tkScanKw'),()=>draw());
     document.getElementById('tkScan').onclick=()=>openScanner(code=>{
       document.getElementById('tkScanKw').value=code; draw();
     });
@@ -2928,7 +3296,7 @@ function startStocktake(ws){
 /* ---------- 预警（库存不足 / 临期过期） ---------- */
 let alertTab='low';
 function viewAlerts(el){
-  const list=DB.products.map(p=>({p,total:qtyInStore(currentStoreId,p.id),gap:Math.round((p.safe-qtyInStore(currentStoreId,p.id))*100)/100}))
+  const list=DB.products.filter(p=>p.cat!==BK_FIN_CAT).map(p=>({p,total:qtyInStore(currentStoreId,p.id),gap:Math.round((p.safe-qtyInStore(currentStoreId,p.id))*100)/100}))
     .filter(x=>x.total<x.p.safe).sort((a,b)=>b.gap-a.gap);
   const exp=expiringRows(currentStoreId);
   const cExp=exp.filter(r=>r.days<0).length;
@@ -3077,7 +3445,7 @@ function newTransfer(ws){
     s.onkeydown=e=>{
       if(e.key!=='Enter') return; e.preventDefault();
       const code=s.value.trim();
-      const p=DB.products.find(x=>x.barcodes.includes(code)||x.code===code)||DB.products.find(x=>x.name.includes(code));
+      const p=DB.products.find(x=>(x.barcodes||[]).includes(code)||x.code===code)||DB.products.find(x=>prodHit(x,code));
       if(p) add(p); else toast('未找到商品','err');
     };
     document.getElementById('trScan').onclick=()=>openScanner(code=>{ const p=findByCode(code); if(p) add(p); else toast('未找到','err'); });
@@ -3113,7 +3481,7 @@ function viewBarcode(el){
   const cat=viewBarcode.cat||'';
   ensureAllBarcodes();                               // 没条码的商品进来自动补上，保证都能出标签
   const cats=[...new Set(DB.products.map(p=>p.cat||'其他'))].sort();
-  const list=DB.products.filter(p=>(!cat||(p.cat||'其他')===cat)&&(!kw||p.name.includes(kw)||p.barcodes.some(b=>b.includes(kw))));
+  const list=DB.products.filter(p=>(!cat||(p.cat||'其他')===cat)&&prodHit(p,kw));
   const catCount=cat?DB.products.filter(p=>(p.cat||'其他')===cat).length:0;
   const noBar=DB.products.filter(p=>!(p.barcodes&&p.barcodes[0])).length;
   const dups=dupBarcodeGroups();
@@ -3121,7 +3489,7 @@ function viewBarcode(el){
   const gr=sheetGrid();
   el.innerHTML=`
     <div class="page-head"><h2>条码工具</h2><span class="sp"></span>
-      ${dupCount?`<button class="btn danger sm" id="bFix">修复重复条码（${dupCount}）</button>`:''}
+      ${dupCount?`<button class="btn danger sm" id="bFix">修复重复条码（${dups.length} 个码）</button>`:''}
       <button class="btn ghost sm" id="bFill">补全缺失条码</button>
       <button class="btn ghost sm" id="bPng">A4 PNG（多选）</button>
       <button class="btn ghost sm" id="bSvg">A4 SVG（多选）</button>
@@ -3138,7 +3506,23 @@ function viewBarcode(el){
     <div class="card"><h3>预览（已选 ${barSel.size} 个）<span class="tag gray" style="margin-left:8px">A4 横向 ${gr.cols}×${gr.rows} · 每张 ${LB_W}×${LB_H}mm · 间距 ${SH_GX}mm</span></h3>
       <div class="label-grid" id="labelGrid"></div>
       <div style="font-size:11.5px;color:#A99C8F;margin-top:10px">预览仅供核对；导出与打印走 A4 横版，一行 ${gr.cols} 张，标签之间留 ${SH_GX}mm 白，扫码不会串码。</div></div>
-    <div class="card"><h3>商品列表${cat?` · ${esc(cat)}`:''}${noBar?`<span class="tag warn" style="margin-left:8px">${noBar} 个缺条码</span>`:''}${dupCount?`<span class="tag err" style="margin-left:8px">${dupCount} 个条码重复</span>`:''}</h3>
+    ${dupCount?`
+    <div class="card" id="dupCard">
+      <h3 style="color:#B02A1D">条码重复明细：${dups.length} 个条码被共用
+        <span class="tag err" style="margin-left:8px">要处理</span></h3>
+      <div style="font-size:12.5px;color:#7A6A5C;line-height:1.9;margin-bottom:8px">
+        下面每个条码都被多个商品共用，扫码会串货、标签重样。点「只改这个」会把后面那几个商品重生成新条码；批量处理按钮在上方。
+      </div>
+      ${dups.map(g=>`<div class="list-item" style="align-items:flex-start">
+        <div class="g">
+          <b style="font-family:ui-monospace,monospace;letter-spacing:.5px">${esc(g.code)}</b>
+          <small style="display:block;margin-top:2px">${g.list.length} 个商品共用：${g.list.map(p=>esc(p.name)+'（'+(p.cat||'其他')+'）').join('、')}${g.self?'<span class="tag warn" style="margin-left:6px">该商品自己重复存了此码</span>':''}</small>
+        </div>
+        <button class="btn ghost sm" data-dfix="${esc(g.code)}">只改这个</button>
+      </div>`).join('')}
+      <div style="font-size:11.5px;color:#A99C8F;margin-top:6px">重新生成的是 69 开头的店内码，原来的标签需要重打。</div>
+    </div>`:''}
+    <div class="card"><h3>商品列表${cat?` · ${esc(cat)}`:''}${noBar?`<span class="tag warn" style="margin-left:8px">${noBar} 个缺条码</span>`:''}${dupCount?`<span class="tag err" style="margin-left:8px">${dups.length} 个条码重复</span>`:''}</h3>
       ${list.length?list.map(p=>`<div class="list-item">
         <input type="checkbox" data-bsel="${p.id}" ${barSel.has(p.id)?'checked':''} style="width:18px;height:18px">
         <div class="g"><b>${esc(p.name)}</b><small>${esc(p.cat||'其他')} · ${esc((p.barcodes&&p.barcodes[0])||'无条码')}</small></div>
@@ -3166,7 +3550,7 @@ function viewBarcode(el){
     const n=fixDupBarcodes();
     render(); toast(n?`已修复 ${n} 个重复条码`:'没有需要修复的');
   };
-  el.querySelector('#bKw').oninput=e=>{viewBarcode.kw=e.target.value; render();};
+  bindKwSearch(el.querySelector('#bKw'),v=>{viewBarcode.kw=v; render();});
   el.querySelector('#bCat').onchange=e=>{viewBarcode.cat=e.target.value; render();};
   el.querySelector('#bFill').onclick=()=>{
     const n=ensureAllBarcodes();
@@ -3186,6 +3570,7 @@ function viewBarcode(el){
     if(!items.length){ toast('该分类下没有商品','err'); return; }
     downloadA4(items,cat);
   };
+  el.querySelectorAll('[data-dfix]').forEach(b=>b.onclick=()=>fixDupGroup(b.dataset.dfix));
   el.querySelectorAll('[data-bsel]').forEach(cb=>cb.onchange=e=>{
     e.target.checked?barSel.add(e.target.dataset.bsel):barSel.delete(e.target.dataset.bsel);
     draw();
@@ -3437,26 +3822,46 @@ function downloadSheetPng(){
 }
 /* 按分类直接导出整版（不依赖勾选） */
 /* 条码重复：同一码对应多个商品会导致标签重复、扫码串码 */
+function dupOfCode(code){
+  code=String(code||'').trim(); if(!code) return 0;
+  return DB.products.filter(p=>(p.barcodes||[]).some(b=>String(b||'').trim()===code)).length;
+}
 function dupBarcodeGroups(){
   const map={};
   DB.products.forEach(p=>{
-    const c=(p.barcodes&&p.barcodes[0])||'';
-    if(!c) return;
-    (map[c]=map[c]||[]).push(p);
+    const bs=(p.barcodes||[]).map(b=>String(b||'').trim()).filter(Boolean);
+    const set=new Set(bs);
+    set.forEach(c=>{ (map[c]=map[c]||[]).push({p,self:bs.filter(x=>x===c).length}); });
   });
-  return Object.keys(map).filter(c=>map[c].length>1).map(c=>({code:c,list:map[c]}));
+  return Object.keys(map)
+    .filter(c=>map[c].length>1||map[c].some(x=>x.self>1))
+    .map(c=>({code:c,list:map[c].map(x=>x.p),self:map[c].some(x=>x.self>1)}));
+}
+/* 只修一个码：第一个商品保留该码（顺手去掉自己重复存的），其余重新生成 */
+function fixDupGroup(code){
+  const g=dupBarcodeGroups().find(x=>x.code===code);
+  if(!g){ toast('这个条码已经不重复了'); return; }
+  const keep=g.list[0];
+  const kb=(keep.barcodes||[]).filter(b=>String(b||'').trim()===code);
+  if(kb.length>1) keep.barcodes=[...new Set(keep.barcodes)];
+  let n=0;
+  g.list.slice(1).forEach(p=>{ const c=nextAutoCode(); p.barcodes=[c]; p.code=c.slice(-6); n++; });
+  save(); log('修复重复条码','条码 '+code+' 重新生成 '+n+' 个');
+  render(); toast(n?('已重新生成 '+n+' 个条码'):'已去掉自己重复存的 '+code);
 }
 function fixDupBarcodes(){
   const groups=dupBarcodeGroups();
   if(!groups.length){ toast('没有重复条码',''); return 0; }
   let n=0;
   groups.forEach(g=>{
+    const keep=g.list[0];
+    if((keep.barcodes||[]).filter(b=>String(b||'').trim()===g.code).length>1) keep.barcodes=[...new Set(keep.barcodes)];
     g.list.slice(1).forEach(p=>{
       const code=nextAutoCode();
       p.barcodes=[code]; p.code=code.slice(-6); n++;
     });
   });
-  if(n){ save(); log('修复重复条码','重新生成 '+n+' 个'); }
+  save(); log('修复重复条码','重新生成 '+n+' 个');
   return n;
 }
 /* 导出前按条码去重，避免同一张标签刷两遍 */
@@ -3606,17 +4011,17 @@ function roleEditor(){
 /* ---------- 日志 ---------- */
 function viewLogs(el){
   const kw=(viewLogs.kw||'').trim();
-  const list=DB.logs.filter(l=>!kw||l.detail.includes(kw)||l.action.includes(kw)||l.user.includes(kw)).slice(0,200);
+  const list=DB.logs.filter(l=>kwHit([l.detail,l.action,l.user,l.store],kw)).slice(0,200);
   el.innerHTML=`
     <div class="page-head"><h2>操作日志</h2><span class="sp"></span>
       <button class="btn ghost sm" id="lExport">导出 Excel</button></div>
-    <div class="toolbar"><input class="input" id="lKw" placeholder="搜索动作 / 内容 / 操作人" value="${esc(kw)}"></div>
+    <div class="toolbar"><input class="input" id="lKw" type="search" placeholder="搜索动作 / 内容 / 操作人" value="${esc(kw)}" autocomplete="off"></div>
     <div class="tbl-wrap"><table>
       <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>内容</th><th>门店</th></tr></thead>
       <tbody>${list.length?list.map(l=>`<tr><td>${fmtDate(l.time)}</td><td>${esc(l.user)}</td>
         <td>${esc(l.action)}</td><td style="white-space:normal">${esc(l.detail)}</td><td>${esc(l.store)}</td></tr>`).join('')
-        :'<tr><td colspan="5"><div class="empty">暂无日志</div></td></tr>'}</tbody></table></div>`;
-  el.querySelector('#lKw').oninput=e=>{viewLogs.kw=e.target.value; render();};
+        :'<tr><td colspan="5"><div class="empty">没有匹配的日志</div></td></tr>'}</tbody></table></div>`;
+  bindKwSearch(el.querySelector('#lKw'),v=>{viewLogs.kw=v; render();});
   el.querySelector('#lExport').onclick=()=>exportLogs(list);
 }
 
@@ -3650,7 +4055,7 @@ function viewSettings(el){
     </div>`;
   const stat=document.getElementById('bkStat');
   stat.textContent='当前数据量：'+DB.products.length+' 个商品 · '+DB.warehouses.length+' 个仓库 · '
-    +(DB.stockIn.length+DB.stockOut.length+DB.stocktakes.length+DB.transfers.length)+' 张单据';
+    +(DB.stockIn.length+DB.stockOut.length+DB.stocktakes.length+DB.transfers.length+(DB.breaks||[]).length)+' 张单据';
   document.getElementById('setLogout').onclick=logout;
   renderCloudCard();
   document.getElementById('bkExport').onclick=()=>{
