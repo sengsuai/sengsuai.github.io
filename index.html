@@ -208,7 +208,7 @@ tr:last-child td{border-bottom:0}
   .mtable td .qty-cell{justify-content:flex-end}
   th,td{padding:8px}
 }
-.modal-foot{display:flex;gap:8px;margin-top:14px}
+.modal-foot{display:flex;gap:8px;margin-top:12px;position:sticky;bottom:-16px;background:#fff;padding:10px 0 2px;box-shadow:0 -10px 14px #fff;z-index:2}
 /* 应用内确认弹窗 */
 .ask-body{font-size:13px;line-height:1.9;white-space:pre-wrap;color:#3A2E25;background:#FDF9F4;
   border:1px solid #F1EAE0;border-radius:10px;padding:10px 12px;max-height:46vh;overflow:auto}
@@ -220,10 +220,11 @@ tr:last-child td{border-bottom:0}
 .bk-fin-name{width:52px;font-size:12.5px;color:#3A2E25}
 .bk-fin-u{width:16px;font-size:11px;color:#A99C8F}
 @media (min-width:761px){.bk-tbl{table-layout:fixed;width:100%}
-.bk-tbl th:nth-child(1){width:152px}.bk-tbl th:nth-child(2){width:126px}
-.bk-tbl th:nth-child(4){width:100px}.bk-tbl th:nth-child(5){width:88px}
-.bk-tbl th:nth-child(6){width:58px}.bk-tbl th:nth-child(7){width:58px}
-.bk-tbl .tag{white-space:nowrap}}
+.bk-tbl th:nth-child(1){width:118px}.bk-tbl th:nth-child(2){width:104px}
+.bk-tbl th:nth-child(4){width:84px}.bk-tbl th:nth-child(5){width:74px}
+.bk-tbl th:nth-child(6){width:46px}.bk-tbl th:nth-child(7){width:104px}
+.bk-tbl .tag{white-space:nowrap}
+.bk-tbl td:nth-child(7) .btn{padding:0 8px;height:28px;font-size:12px}}
 .bk-tbl td.doc-cell{width:auto}
 .doc-items .di-brief{font-size:11.5px;color:#5A4B3F;white-space:normal;line-height:1.7}
 .doc-items .di-sub{font-size:11px;color:#A99C8F;line-height:1.6}
@@ -2394,7 +2395,7 @@ function viewOutbound(el){
 /* ---------- 整只拆解：整只原料按拆解单变成多种成品，损耗单独登记 ---------- */
 let bkFilter={kw:''};
 function rawCandidates(){
-  const WHOLE=['只','头','扇','条','腔'];          // 整只类单位
+  const WHOLE=['只','头','扇','条','腔','斤','公斤'];   // 整只类单位（含按斤称重）
   const BAD=/保鲜膜|保鲜袋|锡纸|油纸|手套|打包|打包盒|餐盒|袋子|纸巾|牙签|吸管/;
   return DB.products.filter(p=>{
     const c=String(p.cat||''), u=String(p.unit||''), n=String(p.name||'');
@@ -2466,10 +2467,12 @@ function viewBreakdown(el){
           <td>${L.qty?`<span class="tag warn">${qu(L.qty,L.unit||'公斤')}</span><div style="font-size:10.5px;color:#A99C8F">${esc(L.reason||'')}</div>`:'<span style="color:#CFC4B6">—</span>'}</td>
           <td class="num">${d.type==='in'?'<span style="color:#1F7A4D">+¥'+money(d.cost)+'</span>':'¥'+money(d.cost)}</td>
           <td>${esc(d.user||'-')}</td>
-          <td><button class="btn ghost sm" data-view-bk="${d.id}">明细</button></td></tr>`;
+          <td style="white-space:nowrap"><button class="btn ghost sm" data-view-bk="${d.id}">明细</button>
+            <button class="btn danger sm" data-del-bk="${d.id}">删除</button></td></tr>`;
       }).join(''):`<tr><td colspan="7"><div class="empty"><span class="big">✂</span>${kw2?'没有匹配的拆解单':'还没有拆解单，点右上角新建'}</div></td></tr>`}</tbody>
     </table>`;
     wrap.querySelectorAll('[data-view-bk]').forEach(b=>b.onclick=()=>openBreakDetail(b.dataset.viewBk));
+    wrap.querySelectorAll('[data-del-bk]').forEach(b=>b.onclick=()=>delBreak(b.dataset.delBk));
     decorateTables(wrap);
   };
   bindKwSearch(el.querySelector('#bkKw'),v=>{ bkFilter.kw=v; paint(); });
@@ -2479,14 +2482,23 @@ function viewBreakdown(el){
 }
 /* 新建整只原料（分类=原料，单位=只，之后去「入库」录入到货） */
 async function addRawSheep(){
-  const has=DB.products.some(p=>p.name==='整羊');
-  if(has){ toast('商品里已经有「整羊」了，直接去「入库」录到货即可'); return; }
-  if(!(await askConfirm('新增整只原料？','会在商品管理里加一个「整羊」，分类「原料」、单位「只」、进价先按 0 记。\n\n建好之后去「入库」把到货的整只录进去，再在本页做拆解单。',{ok:'新增整羊'}))) return;
+  const has=DB.products.find(p=>p.name==='整羊'&&String(p.cat||'').indexOf('原料')>=0);
+  if(has){
+    if(has.unit==='斤'){ toast('商品里已经有「整羊（斤）」了，直接去「入库」录斤数和每斤进价'); return; }
+    /* 原来是按「只」的，改成按斤：库存数字按同一数值当斤处理 */
+    const q=qtyOf(DB.warehouses[0]?.id,has.id);
+    if(!(await askConfirm('把「整羊」改成按斤记？','现在单位是「'+has.unit+'」，改成「斤」之后：\n\n· 入库按「斤数 + 每斤进价」录\n· 拆解按斤扣原料，成本 = 斤数 × 每斤进价\n· 现有库存 '+qty(q)+' '+has.unit+' 会按同数字当斤（请到库存里核对一下实际斤数）',{ok:'改成按斤'}))) return;
+    has.unit='斤';
+    save(); log('修改商品','整羊 单位改为 斤（按斤核算）'); render();
+    toast('已改成按斤，去「入库」录斤数与每斤进价');
+    return;
+  }
+  if(!(await askConfirm('新增整只原料？','会在商品管理里加一个「整羊」，分类「原料」、单位「斤」、进价先按 0 记。\n\n建好之后去「入库」录到货斤数和每斤进价，再在本页做拆解单。',{ok:'新增整羊'}))) return;
   const code=nextAutoCode();
-  DB.products.unshift({id:uid('pd'),name:'整羊',cat:'原料',spec:'',unit:'只',barcodes:[code],code:code.slice(-6),
+  DB.products.unshift({id:uid('pd'),name:'整羊',cat:'原料',spec:'',unit:'斤',barcodes:[code],code:code.slice(-6),
     safe:0,cost:0,price:0,shelfLife:0,createdAt:nowStr()});
-  save(); log('新增商品','整羊 · 原料 · 单位只');
-  render(); toast('已新增「整羊」，去「入库」录到货');
+  save(); log('新增商品','整羊 · 原料 · 单位斤');
+  render(); toast('已新增「整羊（斤）」，去「入库」录斤数与每斤进价');
 }
 /* ===== 拆解成品：固定清单 + 独立库存（不并入大库存） ===== */
 const BK_FIN_CAT='拆解成品';
@@ -2537,8 +2549,8 @@ function startBreakdown(){
         <div style="font-size:11.5px;color:#A99C8F;margin-top:4px" id="bkRawTip"></div></div>
     </div>
     <div class="form-row two">
-      <div class="field"><label>拆解数量（只）*</label><input class="input" id="bkQty" type="number" step="1" min="1" value="1"></div>
-      <div class="field"><label>整只净重（公斤，选填）</label><input class="input" id="bkWeight" type="number" step="0.1" placeholder="如 25"></div>
+      <div class="field"><label id="bkQtyLabel">拆解数量（只）*</label><input class="input" id="bkQty" type="number" step="1" min="1" value="1"></div>
+      <div class="field" id="bkWeightField"><label>整只净重（公斤，选填）</label><input class="input" id="bkWeight" type="number" step="0.1" placeholder="如 25"></div>
     </div>
     <div class="field"><label>拆出的成品（只填斤数，空着就是没有；全空=整只入库）</label>
       <div id="bkFinBox" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px"></div>
@@ -2560,11 +2572,22 @@ function startBreakdown(){
       <span class="bk-fin-name">${esc(d.n)}</span>
       <input class="inp" data-fq="${esc(d.n)}" type="number" step="0.01" min="0" placeholder="斤数">
       <span class="bk-fin-u">${esc(d.u)}</span></div>`).join('');
+    /* 原料按斤还是按只：决定“拆解数量”的单位，以及要不要填整只净重 */
+    const syncUnit=()=>{
+      const p=prod(rawSel.value)||{}, u=uOf(p)||'只';
+      const byWeight=(u==='斤'||u==='公斤');
+      const lb=document.getElementById('bkQtyLabel');
+      if(lb) lb.textContent=(byWeight?'拆解重量（'+u+'）*':'拆解数量（'+u+'）*');
+      qtyEl.step=byWeight?'0.01':'1';
+      qtyEl.min=byWeight?'0.01':'1';
+      const wf=document.getElementById('bkWeightField');
+      if(wf) wf.style.display=byWeight?'none':'';
+    };
     const rawTip=()=>{
-      const p=prod(rawSel.value)||{}, q=qtyOf(whSel.value,rawSel.value);
+      const p=prod(rawSel.value)||{}, q=qtyOf(whSel.value,rawSel.value), u=uOf(p)||'只';
       const c=DB.stock[stockKey(whSel.value,rawSel.value)]?.cost??p.cost??0;
       const tip=document.getElementById('bkRawTip');
-      if(tip) tip.innerHTML='现存 <b>'+qu(q,uOf(p))+'</b> · 进价 ¥'+money(c)+'/'+(p.unit||'只');
+      if(tip) tip.innerHTML='现存 <b>'+qu(q,u)+'</b> · 进价 ¥'+money(c)+'/'+u;
     };
     const finList=()=>[...finBox.querySelectorAll('[data-fq]')].map(i=>({name:i.dataset.fq,qty:Number(i.value)||0}))
       .filter(x=>x.qty>0);
@@ -2576,17 +2599,18 @@ function startBreakdown(){
       const q=ok.reduce((a,l)=>a+l.qty,0);
       const btn=document.getElementById('bkSave'); if(btn) btn.textContent=ok.length?'提交拆解':'整只入库';
       const box=document.getElementById('bkSum');
-      if(box) box.innerHTML=ok.length?['原料：'+esc(p.name||'-')+' × '+n+(p.unit||'只')+'　成本合计 ¥'+money(total),
-        '拆出成品：'+ok.length+' 项　合计 '+qty(q)+'　单只成本 ¥'+money(n?total/n:0),
-        '成品按斤数占比分摊成本，只进「'+BK_FIN_CAT+'」，不加大库存'].join('<br>')
-        :['原料：'+esc(p.name||'-')+' × '+n+(p.unit||'只'),
-        '<b>没填成品 → 这张单按整只入库</b>：原料 +'+n+(p.unit||'只')+'，成本按进价 ¥'+money(c)+'/'+(p.unit||'只')].join('<br>');
+      const uu=uOf(p)||'只';
+      if(box) box.innerHTML=ok.length?['原料：'+esc(p.name||'-')+' × '+n+uu+'　成本合计 ¥'+money(total),
+        '拆出成品：'+ok.length+' 项　合计 '+qty(q)+'　每'+uu+'成本 ¥'+money(n?total/n:0),
+        '成本 = 数量 × 进价，按斤数占比分摊到各成品；成品只进「'+BK_FIN_CAT+'」，不加大库存'].join('<br>')
+        :['原料：'+esc(p.name||'-')+' × '+n+uu,
+        '<b>没填成品 → 这张单按整只入库</b>：原料 +'+n+uu+'，成本按进价 ¥'+money(c)+'/'+uu].join('<br>');
     };
     whSel.onchange=()=>{ rawTip(); sum(); };
-    rawSel.onchange=()=>{ rawTip(); sum(); };
+    rawSel.onchange=()=>{ syncUnit(); rawTip(); sum(); };
     qtyEl.oninput=sum; wEl.oninput=sum;
     finBox.querySelectorAll('[data-fq]').forEach(i=>i.oninput=sum);
-    rawTip(); sum();
+    syncUnit(); rawTip(); sum();
 
     document.getElementById('bkSave').onclick=async()=>{
       const whId=whSel.value, rawPid=rawSel.value;
@@ -2647,6 +2671,34 @@ function startBreakdown(){
       toast(wholeIn?('已入库：'+rawP.name+' +'+n+uOf(rawP)):('拆解完成：'+rawP.name+' 扣 '+n+uOf(rawP)+'，'+items.length+' 项成品已进「'+BK_FIN_CAT+'」'+(lossQ?'，损耗 '+lossQ+lossU+' 已登记':'')));
     };
   });
+}
+
+/* 删除拆解单：库存一并回滚 */
+async function delBreak(id){
+  const d=(DB.breaks||[]).find(x=>x.id===id); if(!d) return;
+  const r=d.raw||{};
+  const isIn=d.type==='in';
+  const lines=[];
+  if(isIn){
+    lines.push('原料：'+(r.name||'-')+' '+qu(r.qty||0,r.unit||'')+' 会被扣回');
+  }else{
+    lines.push('原料：'+(r.name||'-')+' '+qu(r.qty||0,r.unit||'')+' 会加回库存');
+    if((d.items||[]).length)
+      lines.push('成品：'+(d.items||[]).map(i=>i.name+' '+qu(i.qty,i.unit)).join('、')+' 会从拆解成品台账扣回');
+  }
+  lines.push('\n删除后这张单不再显示，库存按上面回滚。数量为 0 的成品从台账里消失。');
+  if(!(await askConfirm('删除这张'+(isIn?'入库单':'拆解单')+'？', lines.join('\n'),{ok:'删除',danger:true}))) return;
+
+  if(isIn){
+    setQty(d.whId,r.pid,-(Number(r.qty)||0),{silent:true});
+  }else{
+    setQty(d.whId,r.pid,Number(r.qty)||0,{silent:true});
+    (d.items||[]).forEach(i=>bkAdd(d.whId,i.pid,-(Number(i.qty)||0)));
+  }
+  DB.breaks=(DB.breaks||[]).filter(x=>x.id!==id);
+  log('删除单据',d.no+' 已删除，库存已回滚');
+  save(); render();
+  toast('已删除 '+d.no+'，库存已回滚');
 }
 
 /* 拆解单明细 */
