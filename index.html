@@ -465,6 +465,32 @@ const PERMS=[
   ['logs','操作日志','✎'],['settings','系统设置','⛭']
 ];
 const ALL_PERMS=PERMS.map(p=>p[0]);
+/* 默认角色（角色表被云同步清空时用来兜底恢复，见 ensureRoles） */
+const DEF_ROLES=[
+  {id:'role_admin',name:'管理员',perms:ALL_PERMS.slice(),stores:'all'},
+  {id:'role_manager',name:'店长',perms:['dashboard','products','inbound','outbound','stock','stocktake','alerts','transfer','barcode','logs','purchase','breakdown'],stores:'all'},
+  {id:'role_keeper',name:'库管',perms:['dashboard','inbound','outbound','stock','stocktake','alerts','barcode','breakdown'],stores:'all'},
+  {id:'role_staff',name:'员工',perms:['dashboard','stock','inbound'],stores:'all'}
+];
+/* 保证角色表完整：缺管理员/店长/库管/员工就补回，权限只补不减，已有自定义角色保留。
+   返回 true 表示有改动（需要回写本地并推回云端）。 */
+function ensureRoles(){
+  if(!Array.isArray(DB.roles)) DB.roles=[];
+  let ch=false;
+  DEF_ROLES.forEach(d=>{
+    const cur=DB.roles.find(r=>r&&r.id===d.id);
+    if(!cur){
+      DB.roles.push({id:d.id,name:d.name,perms:d.perms.slice(),stores:'all'}); ch=true; return;
+    }
+    if(!Array.isArray(cur.perms)){ cur.perms=[]; ch=true; }
+    if(d.id==='role_admin'){
+      if(cur.perms.length!==ALL_PERMS.length){ cur.perms=ALL_PERMS.slice(); ch=true; }
+    }else{
+      d.perms.forEach(p=>{ if(cur.perms.indexOf(p)<0){ cur.perms.push(p); ch=true; } });
+    }
+  });
+  return ch;
+}
 
 const SEED_PRODUCTS=[
   ['肥牛卷','500g/盒','盒','肉类',28.5,42,10,'6901234500011'],
@@ -580,6 +606,7 @@ function load(){
       // 有出库权限的，自动补「整只拆解」权限
       if(r.perms.indexOf('outbound')>=0&&r.perms.indexOf('breakdown')<0) r.perms.push('breakdown');
     });
+    if(ensureRoles()) saveLocalOnly();      // 角色表被清空/缺角色时兜底补回
   }catch(e){ DB=seed(); }
   const s=JSON.parse(localStorage.getItem(SESSION)||'null');
   CUR=s?DB.users.find(u=>u.id===s.id&&u.active):null;
@@ -794,12 +821,21 @@ function markDirty(){
 }
 async function pushLive(){
   if(!liveOn()||livePushBusy) return 0;
+  // 硬闸：本机还是空库/种子库、或刚初始化还没跟云端核对过，绝不上传（否则会把云端整库删光）
+  if(window.__needPull||!Array.isArray(DB.products)||DB.products.length<5) return 0;
   const d=liveDirty();
   if(!d.size) return 0;
   livePushBusy=true;
   try{
     const e=liveEntries(), pre=livePrefix(), now=new Date().toISOString(), rows=[];
-    d.forEach(k=>{ rows.push({room:pre+k,payload:(e[k]===undefined?{__del:1}:e[k]),updated_at:now}); });
+    const noRoleDel=!(Array.isArray(DB.roles)&&DB.roles.length);
+    const noUserDel=!(Array.isArray(DB.users)&&DB.users.length);
+    d.forEach(k=>{
+      // 角色表/账号表是权限命脉：本机读成空时绝不往云端推删除，否则所有设备菜单全空
+      if(noRoleDel&&(k==='order|roles'||k.indexOf('roles|')===0)){ d.delete(k); return; }
+      if(noUserDel&&(k==='order|users'||k.indexOf('users|')===0)){ d.delete(k); return; }
+      rows.push({room:pre+k,payload:(e[k]===undefined?{__del:1}:e[k]),updated_at:now});
+    });
     for(let i=0;i<rows.length;i+=200){
       const h=sbHeaders(); h['Prefer']='resolution=merge-duplicates,return=minimal';
       await sbFetch('blf_docs?on_conflict=room',{method:'POST',headers:h,body:JSON.stringify(rows.slice(i,i+200))});
@@ -854,7 +890,9 @@ function rebuildFromEntries(e){
   DB.stock=st;
   if(e['meta|seq']&&!e['meta|seq'].__del) DB.seq=e['meta|seq'];
   DB._t=DB._t||Date.now();   // 有数据了，别再当“全新空设备”
+  const fixed=ensureRoles(); // 云端把角色表删空了也要补回来，否则全员没菜单
   saveLocalOnly();
+  if(fixed){ try{ markDirty(); }catch(err){} }   // 补回的角色再推回云端
   if(document.activeElement&&/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)){
     window.__renderLater=true;                      // 正在输入，别打断输入法
   }else{
@@ -884,6 +922,7 @@ async function pullLive(silent){
     const newest=all.length?all[all.length-1].updated_at:null;
     cloudSet({lastPull:newest||last||null,lastRecv:all.length});
     liveRecv=all.length;
+    if(all.length) window.__needPull=false;   // 已经跟云端核对过，才放开上传
     return merged;
   }catch(err){ if(!silent) toast('接收失败：'+err.message,'err'); return -1; }
   finally{ livePullBusy=false; }
@@ -912,6 +951,12 @@ function stopLiveSync(){ if(liveTimer){ clearInterval(liveTimer); liveTimer=null
 /* 首次把本地整库拆成云端分片（只新增行，不删任何已有数据） */
 async function migrateToLive(){
   if(!cloudReady()){ toast('先连上云端','err'); return false; }
+  // 本机是全新/种子库：先把云端拉下来，绝不拿空库去建分片
+  if(window.__needPull||(DB.products||[]).length<20){
+    await pullLive(true);
+    if((DB.products||[]).length>=20){ window.__needPull=false; return false; }
+    toast('本机没有商品数据，暂不建分片。请先「从云端下载」','err'); return false;
+  }
   let legacy=null;
   try{ legacy=await cloudGetRaw(); }
   catch(e){ toast('连不上云端，暂不开启实时同步：'+e.message,'err'); return false; }   // 读不到旧数据就不迁移，避免把空库当成基准
@@ -1488,7 +1533,7 @@ function log(action,detail){
 function can(p){ if(!CUR) return false; const r=roleOf(CUR); if(!r) return false;
   if(p==='breakdown'&&r.perms.indexOf('outbound')>=0) return true;   // 有出库权限就能用拆解
   return r.perms.includes(p); }
-function roleOf(u){ return DB.roles.find(r=>r.id===u.roleId); }
+function roleOf(u){ return (DB.roles||[]).find(r=>r&&r.id===u.roleId); }
 /* 管理员：可删除出入库单 / 商品 */
 function isAdminUser(){ return !!CUR&&CUR.roleId==='role_admin'; }
 /* 商品删除权限（管理员 / 店长） */
@@ -4892,7 +4937,8 @@ function bootUI(){
 }
 async function init(){
   load();
-  await cloudAutoStart();
+  // 云同步放后台跑：网络慢/被限流时不能把界面卡在登录页
+  setTimeout(()=>{ cloudAutoStart().catch(()=>{}); },0);
   if(CUR){
     document.getElementById('login').classList.add('hide');
     document.getElementById('app').classList.remove('hide');
